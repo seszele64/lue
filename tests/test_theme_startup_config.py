@@ -70,6 +70,7 @@ def _run_startup(
     env_theme: str | None = None,
     cli_theme: str | None = None,
     theme_strict: bool = False,
+    env_extras: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a real, short CLI startup against a temp config dir and temp book.
 
@@ -111,6 +112,10 @@ except SystemExit as exc:
     sys.stderr.write("SYSTEM_EXIT:" + str(exc.code) + "\\n")
 sys.stdout.write("GLOBALS=" + json.dumps({{n: getattr(config, n, "<missing>")
     for n in ("THEME_NAME", "THEME_CLI", "THEME_STRICT")}}) + "\\n")
+from lue import ui as _ui
+_c = _ui.COLORS
+sys.stdout.write("COLORS=" + json.dumps({{n: (_c[n] if isinstance(_c, dict)
+    else getattr(_c, n, "<missing>")) for n in ("TEXT_HIGHLIGHT", "TEXT_NORMAL")}}) + "\\n")
 """.format(config_dir=str(config_dir), sentinel=SENTINEL, argv=argv)
 
     env = os.environ.copy()
@@ -129,6 +134,11 @@ sys.stdout.write("GLOBALS=" + json.dumps({{n: getattr(config, n, "<missing>")
     env.pop("LUE_COLOR_TEXT_NORMAL", None)
     if env_theme is not None:
         env["LUE_THEME"] = env_theme
+    for key in list(env):
+        if key.startswith("LUE_COLOR_") or key.startswith("LUE_ICON_"):
+            env.pop(key, None)
+    if env_extras:
+        env.update(env_extras)
 
     return subprocess.run(
         [sys.executable, "-c", code],
@@ -145,6 +155,15 @@ def _startup_globals(proc: subprocess.CompletedProcess[str]) -> dict:
     # The reader emits terminal escape sequences without a trailing newline,
     # so GLOBALS= may be prefixed by ANSI codes on the same line.
     marker = "GLOBALS="
+    position = proc.stdout.find(marker)
+    if position == -1:
+        return {}
+    return json.loads(proc.stdout[position + len(marker) :].splitlines()[0])
+
+
+def _startup_colors(proc: subprocess.CompletedProcess[str]) -> dict:
+    """Parse the applied ui.COLORS snapshot emitted by the startup harness."""
+    marker = "COLORS="
     position = proc.stdout.find(marker)
     if position == -1:
         return {}
@@ -398,3 +417,60 @@ def test_black_theme_keeps_grey78_text_highlight():
     spec, _warnings = theme.build_theme("black", environ={}, strict=False)
     theme.apply_theme(spec)
     assert _color("TEXT_HIGHLIGHT") == "grey78"
+
+
+# ── Hardening: startup must APPLY the resolved theme, not just name it ────
+
+
+@pytest.mark.integration
+def test_startup_config_black_applies_grey78_colours(tmp_path):
+    """config-alone [ui] theme='black' applies black preset colours at startup.
+
+    Guards the wrong implementation that sets config.THEME_NAME to the config
+    value but never applies the preset to ui.COLORS. grey78 is a contract
+    literal (behaviour 10), not derived from the code under test.
+    """
+    proc = _run_startup(tmp_path, config_theme="black")
+    globals_seen = _startup_globals(proc)
+    colors_seen = _startup_colors(proc)
+    assert globals_seen.get("THEME_NAME") != SENTINEL, (
+        "startup path was not exercised",
+        globals_seen,
+        proc.stderr,
+    )
+    assert globals_seen.get("THEME_NAME") == "black", (globals_seen, proc.stderr)
+    assert colors_seen.get("TEXT_HIGHLIGHT") == "grey78", (colors_seen, proc.stderr)
+
+
+@pytest.mark.integration
+def test_startup_strict_unknown_env_token_warns_and_applies_default(tmp_path):
+    """--theme-strict + unknown env token + non-default preset -> warning + default.
+
+    The selected preset is 'black' (non-default); the hard Stage-B error must
+    warn (naming the unknown token) and actually apply the *default* theme and
+    colours, not merely set THEME_NAME. Expected values are the contract's
+    fallback-to-default rule and the explicit grey78/grey46 literals that the
+    fallback must NOT match (behaviours 3, 4, 10).
+    """
+    proc = _run_startup(
+        tmp_path,
+        cli_theme="black",
+        theme_strict=True,
+        env_extras={"LUE_COLOR_NOT_A_TOKEN": "blue"},
+    )
+    combined = proc.stdout + proc.stderr
+    assert "not_a_token" in combined.lower(), combined[-2000:]
+
+    globals_seen = _startup_globals(proc)
+    colors_seen = _startup_colors(proc)
+    assert globals_seen.get("THEME_NAME") != SENTINEL, (
+        "startup path was not exercised",
+        globals_seen,
+        proc.stderr,
+    )
+    assert globals_seen.get("THEME_NAME") == "default", (globals_seen, proc.stderr)
+    highlight = colors_seen.get("TEXT_HIGHLIGHT")
+    assert highlight is not None, (colors_seen, proc.stderr)
+    # Default must be applied for real: not the selected black preset (grey78)
+    # and not the other preset (grey46).
+    assert highlight not in ("grey78", "grey46"), (colors_seen, proc.stderr)

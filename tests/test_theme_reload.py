@@ -391,3 +391,226 @@ def test_no_new_default_highlight_cycle_binding(layout):
         and ("cycle" in str(command).lower() or "next" in str(command).lower())
     }
     assert cycle_keys <= {"w"}, (layout, cycle_keys)
+
+
+# ── Hardening: R must reach reload through the real key-input dispatch ────
+
+
+@pytest.mark.integration
+def test_key_r_dispatches_reload_theme_command(monkeypatch):
+    """Pressing R through the key-input handler dispatches 'reload_theme'.
+
+    CONTRACT.md names the boundary as "key R -> cmd 'reload_theme'". This test
+    drives the real key-input handler (lue.input_handler), not the private
+    _reload_theme method, and observes what command the reader dispatches.
+    It kills a wrong implementation that leaves R unbound or bound to a
+    different command even though the layout JSON looks correct.
+    """
+    from lue import config, input_handler
+
+    monkeypatch.setattr(config, "THEME_CLI", None, raising=False)
+    monkeypatch.setattr(config, "THEME_STRICT", False, raising=False)
+    obj = _new_lue()
+    dispatched: list[str] = []
+    monkeypatch.setattr(obj, "post_command", lambda cmd: dispatched.append(cmd), raising=False)
+
+    input_handler._process_normal_key(obj, "R")
+
+    assert dispatched == ["reload_theme"], dispatched
+
+
+def _run_key_r_observable_reload(tmp_path: Path) -> dict:
+    """Drive R -> 'reload_theme' -> reload in a fresh process (no global leak).
+
+    NOTE ON SCOPE: the production command loop that normally consumes
+    ``post_command`` commands is NOT driven here. A test-side stand-in observes
+    the dispatched command at ``post_command`` and then calls the product's
+    real ``_reload_theme`` handler directly. This test therefore covers the
+    contract's "key R -> cmd 'reload_theme'" mapping plus an observable reload
+    by that handler; it is NOT end-to-end command-queue coverage.
+    """
+    config_dir = tmp_path / "configdir"
+    config_dir.mkdir(exist_ok=True)
+
+    code = SCRUB_SNIPPET + """
+import json, sys
+import platformdirs
+platformdirs.user_config_dir = lambda *a, **k: CFGDIR
+from lue import config, ui, theme, input_handler
+from lue.reader import Lue
+config.THEME_CLI = 'black'
+config.THEME_STRICT = False
+spec, _w = theme.build_theme('white', environ={}, strict=False)
+theme.apply_theme(spec)
+config.THEME_NAME = 'white'
+colors = ui.COLORS
+def highlight():
+    return colors['TEXT_HIGHLIGHT'] if isinstance(colors, dict) \\
+        else getattr(colors, 'TEXT_HIGHLIGHT', '<missing>')
+before = highlight()
+obj = Lue.__new__(Lue)
+obj._theme_generation = 4
+obj.last_rendered_state = 'CACHE-SENTINEL'
+dispatched = []
+def dispatch_and_run(cmd):
+    dispatched.append(cmd)
+    getattr(obj, '_' + cmd)()  # test-side stand-in for the command loop
+obj.post_command = dispatch_and_run
+input_handler._process_normal_key(obj, 'R')
+print('RESULT=' + json.dumps({
+    'dispatched': dispatched,
+    'before_highlight': before,
+    'generation': getattr(obj, '_theme_generation', '<missing>'),
+    'cache': repr(getattr(obj, 'last_rendered_state', '<missing>')),
+    'theme_name': getattr(config, 'THEME_NAME', '<missing>'),
+    'text_highlight': highlight(),
+}))
+""".replace("CFGDIR", repr(str(config_dir)))
+
+    env = os.environ.copy()
+    env.update(
+        {
+            "PYTHONPATH": str(REPO),
+            "HOME": str(tmp_path),
+            "XDG_CONFIG_HOME": str(config_dir),
+            "LUE_THEME": "white",
+            "LUE_TTS_PARALLEL_ENABLED": "False",
+        }
+    )
+    for key in list(env):
+        if key.startswith("LUE_COLOR_") or key.startswith("LUE_ICON_"):
+            env.pop(key, None)
+
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(tmp_path),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    for line in proc.stdout.splitlines():
+        if line.startswith("RESULT="):
+            return json.loads(line.split("=", 1)[1])
+    return {"stdout": proc.stdout, "stderr": proc.stderr, "returncode": proc.returncode}
+
+
+@pytest.mark.integration
+def test_key_r_dispatch_standin_executes_observable_reload(tmp_path):
+    """R dispatches 'reload_theme' and the product handler visibly reloads state.
+
+    Test-side stand-in coverage (see _run_key_r_observable_reload): the R ->
+    command mapping is exercised by the real key-input handler; the command ->
+    reload step uses a stand-in, not the production command loop.
+    """
+    result = _run_key_r_observable_reload(tmp_path)
+    assert result.get("dispatched") == ["reload_theme"], result
+    assert result.get("before_highlight") == "grey46", result  # pre-condition
+    assert result.get("generation") == 5, result
+    assert result.get("cache") == "None", result
+    assert result.get("theme_name") == "black", result
+    assert result.get("text_highlight") == "grey78", result
+
+
+# ── Hardening: failure paths must not raise out of _reload_theme ───────────
+
+
+@pytest.mark.integration
+def test_reload_invalid_theme_does_not_raise(tmp_path):
+    """A malformed configured theme must not raise out of _reload_theme.
+
+    The existing subprocess helper records the outcome in a "state" field;
+    the preservation-only test ignores it, so a raising implementation would
+    still pass. This test asserts the swallowed state explicitly.
+    """
+    red_ref = str(tmp_path / "configdir" / "themes" / "red.toml")
+    result = _run_config_reload(tmp_path, red_ref=red_ref, invalid=True)
+    assert result.get("state") == "ok", result
+
+
+def _run_config_error_reload(tmp_path: Path) -> dict:
+    """Reload with an unreadable config.toml so load_config raises ConfigError.
+
+    A good white theme is seeded first, then _reload_theme is called with the
+    config file chmod'ed unreadable. The outcome is captured in a RESULT line.
+    """
+    config_dir = tmp_path / "configdir"
+    config_dir.mkdir(exist_ok=True)
+    config_file = config_dir / "config.toml"
+    config_file.write_text('[ui]\ntheme = "black"\n', encoding="utf-8")
+
+    code = SCRUB_SNIPPET + """
+import json, sys
+import platformdirs
+platformdirs.user_config_dir = lambda *a, **k: CFGDIR
+from lue import config, ui, theme
+from lue.reader import Lue
+spec, _w = theme.build_theme('white', environ={}, strict=False)
+theme.apply_theme(spec)
+config.THEME_NAME = 'white'
+config.THEME_CLI = None
+config.THEME_STRICT = False
+obj = Lue.__new__(Lue)
+obj._theme_generation = 3
+obj.last_rendered_state = 'CACHE-SENTINEL'
+state = 'unchanged'
+try:
+    obj._reload_theme()
+    state = 'ok'
+except Exception as exc:
+    state = 'raised:' + type(exc).__name__
+colors = ui.COLORS
+def color(n):
+    return colors[n] if isinstance(colors, dict) else getattr(colors, n, '<missing>')
+print('RESULT=' + json.dumps({
+    'state': state,
+    'generation': getattr(obj, '_theme_generation', '<missing>'),
+    'cache': repr(getattr(obj, 'last_rendered_state', '<missing>')),
+    'theme_name': getattr(config, 'THEME_NAME', '<missing>'),
+    'text_highlight': color('TEXT_HIGHLIGHT'),
+}))
+""".replace("CFGDIR", repr(str(config_dir)))
+
+    env = os.environ.copy()
+    env.update(
+        {
+            "PYTHONPATH": str(REPO),
+            "HOME": str(tmp_path),
+            "XDG_CONFIG_HOME": str(config_dir),
+            "LUE_TTS_PARALLEL_ENABLED": "False",
+        }
+    )
+    env.pop("LUE_THEME", None)
+    for key in list(env):
+        if key.startswith("LUE_COLOR_") or key.startswith("LUE_ICON_"):
+            env.pop(key, None)
+
+    config_file.chmod(0o000)
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=str(tmp_path),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    finally:
+        config_file.chmod(0o644)
+    for line in proc.stdout.splitlines():
+        if line.startswith("RESULT="):
+            return json.loads(line.split("=", 1)[1])
+    return {"stdout": proc.stdout, "stderr": proc.stderr, "returncode": proc.returncode}
+
+
+@pytest.mark.integration
+def test_reload_config_error_does_not_raise_or_mutate(tmp_path):
+    """load_config raising ConfigError keeps generation, cache and colours."""
+    result = _run_config_error_reload(tmp_path)
+    assert result.get("state") == "ok", result
+    assert result.get("generation") == 3, result
+    assert result.get("cache") == repr("CACHE-SENTINEL"), result
+    assert result.get("theme_name") == "white", result
+    assert result.get("text_highlight") == "grey46", result
