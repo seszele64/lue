@@ -5,11 +5,12 @@ import re
 import signal
 import logging
 import subprocess
+import time
 from rich.console import Console
 from rich.text import Text
 import platformdirs
 
-from . import config, content_parser, progress_manager, audio, ui, input_handler, audio_sink
+from . import config, content_parser, progress_manager, audio, ui, input_handler, audio_sink, sleep_timer
 from .tts.base import TTSBase
 from .timing_calculator import (
     mapping_for_displayed_words,
@@ -76,6 +77,20 @@ class Lue:
         # Add pause toggle lock and task tracking
         self.pause_toggle_lock = asyncio.Lock()
         self.current_pause_toggle_task = None
+
+        # Sleep timer (pauses playback at the deadline; polled by the command
+        # loop, never a long-lived task).  ``sleep_initial_minutes`` is set by
+        # ``--sleep`` through ``config`` before the reader is constructed.
+        self.sleep = sleep_timer.SleepTimer(
+            presets=config.SLEEP_TIMER_PRESETS_MINUTES,
+            step=config.SLEEP_TIMER_STEP_MINUTES,
+            min_minutes=config.SLEEP_TIMER_MIN_MINUTES,
+            max_minutes=config.SLEEP_TIMER_MAX_MINUTES,
+        )
+        self.sleep_initial_minutes = config.SLEEP_TIMER_INITIAL_MINUTES
+        self.sleep_toast_text = ""
+        self.sleep_toast_until = 0.0
+        self.sleep_toast_id = 0
 
         # Recent books menu state
         self.show_recent_menu = False
@@ -533,6 +548,48 @@ class Lue:
         return (text_area_left <= click_x <= text_area_right and
                 text_area_top <= click_y <= text_area_bottom)
 
+    def _title_progress_geometry(self, width, progress_percent):
+        """Return ``(bar_start_x, bar_width)`` for the mode 1/2 panel title row.
+
+        Mirrors the title arithmetic in :func:`lue.ui.display_ui` exactly --
+        including the sleep-countdown chip that sits between the connecting
+        line and the percentage while a timer is armed -- so hit-testing stays
+        on top of the glyphs the user actually sees.  Without the chip term a
+        click would land ``chip_space`` cells to the left of the bar.
+        """
+        progress_bar_width = 10
+        filled_blocks = int((progress_percent / 100) * progress_bar_width)
+        empty_blocks = progress_bar_width - filled_blocks
+        progress_bar = (ui.ICONS.PROGRESS_FILLED * filled_blocks
+                        + ui.ICONS.PROGRESS_EMPTY * empty_blocks)
+
+        percentage_text = f"{int(progress_percent)}% {progress_bar}"
+
+        # Same measurement the UI uses: ``"{icon} {label}"`` in terminal cells.
+        try:
+            sleep_label = self._sleep_ui_snapshot()[1]
+        except Exception:  # noqa: BLE001 - hit-testing must never raise
+            sleep_label = None
+        _, sleep_cells = ui._sleep_title_chip(sleep_label)
+        chip_space = sleep_cells + 1 if sleep_cells else 0
+
+        available_width = width - len(percentage_text) - 6 - chip_space
+
+        if len(self.book_title) > available_width:
+            title_text = f"{self.book_title[:available_width-3]}..."
+        else:
+            title_text = self.book_title
+
+        used_space = len(title_text) + len(percentage_text) + 2 + chip_space
+        remaining_space = width - used_space - 6
+        connecting_len = max(0, remaining_space)
+
+        # Format: "{title} {connecting_line} {chip } {percentage}% {bar}"
+        # Account for panel border (3 chars from left edge).
+        progress_bar_start_x = (3 + len(title_text) + 1 + connecting_len + 1
+                                + chip_space + len(f"{int(progress_percent)}% "))
+        return progress_bar_start_x, progress_bar_width
+
     def _is_click_on_progress_bar(self, click_x, click_y):
         """Check if click is on the progress bar area."""
         width, height = ui.get_terminal_size()
@@ -541,29 +598,10 @@ class Lue:
         if click_y != 1:
             return False
         
-        # Calculate exact progress bar position using same logic as display_ui
         progress_percent = self._calculate_ui_progress_percentage()
-        progress_bar_width = 10
-        filled_blocks = int((progress_percent / 100) * progress_bar_width)
-        empty_blocks = progress_bar_width - filled_blocks
-        progress_bar = "▓" * filled_blocks + "░" * empty_blocks
-        
-        percentage_text = f"{int(progress_percent)}% {progress_bar}"
-        available_width = width - len(percentage_text) - 6
-        
-        if len(self.book_title) > available_width:
-            title_text = f"{self.book_title[:available_width-3]}..."
-        else:
-            title_text = self.book_title
-        
-        used_space = len(title_text) + len(percentage_text) + 2
-        remaining_space = width - used_space - 6
-        connecting_line = "─" * max(0, remaining_space)
-        
-        # Calculate the exact position of the progress bar
-        # Format: "{title} {connecting_line} {percentage}% {progress_bar}"
-        # Account for panel border (3 chars from left edge)
-        progress_bar_start_x = 3 + len(title_text) + 1 + len(connecting_line) + 1 + len(f"{int(progress_percent)}% ")
+        progress_bar_start_x, progress_bar_width = self._title_progress_geometry(
+            width, progress_percent
+        )
         progress_bar_end_x = progress_bar_start_x + progress_bar_width
         
         return progress_bar_start_x <= click_x < progress_bar_end_x
@@ -572,29 +610,10 @@ class Lue:
         """Handle click on progress bar to jump to position."""
         width, height = ui.get_terminal_size()
         
-        # Calculate exact progress bar position using same logic as display_ui
         progress_percent = self._calculate_ui_progress_percentage()
-        progress_bar_width = 10
-        filled_blocks = int((progress_percent / 100) * progress_bar_width)
-        empty_blocks = progress_bar_width - filled_blocks
-        progress_bar = "▓" * filled_blocks + "░" * empty_blocks
-        
-        percentage_text = f"{int(progress_percent)}% {progress_bar}"
-        available_width = width - len(percentage_text) - 6
-        
-        if len(self.book_title) > available_width:
-            title_text = f"{self.book_title[:available_width-3]}..."
-        else:
-            title_text = self.book_title
-        
-        used_space = len(title_text) + len(percentage_text) + 2
-        remaining_space = width - used_space - 6
-        connecting_line = "─" * max(0, remaining_space)
-        
-        # Calculate the exact position of the progress bar
-        # Format: "{title} {connecting_line} {percentage}% {progress_bar}"
-        # Account for panel border (3 chars from left edge)
-        progress_bar_start_x = 3 + len(title_text) + 1 + len(connecting_line) + 1 + len(f"{int(progress_percent)}% ")
+        progress_bar_start_x, progress_bar_width = self._title_progress_geometry(
+            width, progress_percent
+        )
         
         # Check if click is within the actual progress bar
         if progress_bar_start_x <= click_x < progress_bar_start_x + progress_bar_width:
@@ -1227,6 +1246,112 @@ class Lue:
             return None
         return (seg.pos, resume_src)
 
+    # ── Sleep timer ────────────────────────────────────────────────────────
+    #
+    # Expiry *pauses* playback (never quits or rewinds), so the listener wakes
+    # up on the sentence they fell asleep on.  The deadline is polled from the
+    # command loop in ``run``: no timer task to leak or cancel on book switch.
+
+    def _monotonic_now(self):
+        """Monotonic clock for the sleep timer (event loop when available)."""
+        loop = self.loop
+        if loop is not None:
+            try:
+                return loop.time()
+            except Exception:  # noqa: BLE001 - closed loop during shutdown
+                pass
+        return time.monotonic()
+
+    def _set_paused(self, paused):
+        """Set the paused flag and drive audio teardown/restart for it."""
+        self.is_paused = bool(paused)
+        self._save_extended_progress()
+        # Track the pause toggle task for proper management
+        self.current_pause_toggle_task = asyncio.create_task(
+            self._handle_pause_toggle()
+        )
+
+    def _sleep_set_toast(self, text):
+        """Show a transient sleep-timer toast for ``SLEEP_TIMER_TOAST_SECONDS``."""
+        if not text:
+            return
+        self.sleep_toast_text = text
+        self.sleep_toast_until = self._monotonic_now() + max(
+            0.0, float(config.SLEEP_TIMER_TOAST_SECONDS)
+        )
+        self.sleep_toast_id += 1
+
+    def _sleep_announce(self, minutes=None):
+        """Toast the current (or given) setting; returns the toast text."""
+        if minutes is None:
+            minutes = self.sleep.minutes if self.sleep.armed() else 0
+        text = f"Sleep timer: {int(minutes)}m" if minutes else "Sleep timer: off"
+        logging.info("%s", text)
+        self._sleep_set_toast(text)
+        return text
+
+    def _sleep_cycle(self):
+        """Advance to the next preset (or off) and announce it."""
+        return self._sleep_announce(self.sleep.cycle(self._monotonic_now()))
+
+    def _sleep_adjust(self, delta):
+        """Grow/shrink the configured duration by *delta* minutes."""
+        return self._sleep_announce(
+            self.sleep.adjust(delta, self._monotonic_now())
+        )
+
+    def _sleep_cancel(self):
+        """Switch the sleep timer off."""
+        self.sleep.cancel()
+        return self._sleep_announce(0)
+
+    def _check_sleep_timer(self):
+        """Pause playback once the deadline passes (polled, not a task)."""
+        if not self.sleep.armed():
+            return False
+        now = self._monotonic_now()
+        if not self.sleep.expired(now):
+            return False
+
+        # Disarm first so a slow pause toggle cannot expire twice.
+        self.sleep.cancel()
+
+        # Already paused (e.g. the listener paused by hand just before the
+        # deadline): the timer still disarms, but there is nothing to pause and
+        # a second pause toggle would just churn audio for no reason.
+        was_playing = not self.is_paused
+        if was_playing:
+            logging.info("Sleep timer elapsed; pausing playback")
+            self._sleep_set_toast("Sleep timer elapsed: paused")
+            self._set_paused(True)
+        else:
+            logging.info("Sleep timer elapsed; playback already paused")
+            self._sleep_set_toast("Sleep timer elapsed")
+
+        asyncio.create_task(ui.display_ui(self))
+        return True
+
+    def _sleep_ui_snapshot(self):
+        """Return ``(dirty_key, label, (toast_id, toast_text))`` for the UI.
+
+        ``dirty_key`` changes once per second while armed (the countdown) and
+        once per toast, which is what makes the render loop repaint at 1 Hz
+        instead of only on sentence changes.
+        """
+        now = self._monotonic_now()
+        seconds, revision = self.sleep.key(now)
+        label = sleep_timer.format_seconds(seconds) if self.sleep.armed() else None
+
+        toast_text = self.sleep_toast_text or ""
+        if not toast_text or now >= self.sleep_toast_until:
+            toast_text = ""
+            toast_id = 0
+        else:
+            toast_id = self.sleep_toast_id
+
+        dirty_key = (revision, seconds, toast_id, toast_text)
+        return (dirty_key, label, (toast_id, toast_text))
+
     async def _handle_pause_toggle(self):
         """Handle pause/resume toggle with proper locking to prevent concurrent audio playback."""
         async with self.pause_toggle_lock:
@@ -1539,6 +1664,10 @@ class Lue:
 
     async def run(self):
         self.loop = asyncio.get_running_loop()
+        if self.sleep_initial_minutes:
+            # ``--sleep`` armed at startup: paces the deadline from here so the
+            # book loading / TTS init time is not part of the countdown.
+            self.sleep.arm(self.sleep_initial_minutes, self._monotonic_now())
         self.loop.add_reader(sys.stdin.fileno(), input_handler.process_input, self)
         
         # Enable mouse reporting for drag events (button motion only)
@@ -1565,6 +1694,10 @@ class Lue:
         await audio.play_from_current_position(self)
         
         while self.running:
+            # Sleep timer is polled here (at least twice a second via the 0.5s
+            # command timeout) so expiry cannot be missed while no keys arrive.
+            self._check_sleep_timer()
+
             # Check for spontaneous pipeline death (Bug 2)
             if (self.player_task and self.player_task.done()
                     and not self.playback_finished_event.is_set()):
@@ -1835,10 +1968,19 @@ class Lue:
                 self._save_extended_progress()
             elif cmd == 'pause':
                 if not self.tts_model: continue
-                self.is_paused = not self.is_paused
-                self._save_extended_progress()
-                # Track the pause toggle task for proper management
-                self.current_pause_toggle_task = asyncio.create_task(self._handle_pause_toggle())
+                self._set_paused(not self.is_paused)
+            elif cmd == 'sleep_timer_cycle':
+                self._sleep_cycle()
+                asyncio.create_task(ui.display_ui(self))
+            elif cmd == 'sleep_timer_more':
+                self._sleep_adjust(self.sleep.step)
+                asyncio.create_task(ui.display_ui(self))
+            elif cmd == 'sleep_timer_less':
+                self._sleep_adjust(-self.sleep.step)
+                asyncio.create_task(ui.display_ui(self))
+            elif cmd == 'sleep_timer_cancel':
+                self._sleep_cancel()
+                asyncio.create_task(ui.display_ui(self))
             elif cmd in ['scroll_page_up', 'scroll_page_down']:
                 if config.SMOOTH_SCROLLING_ENABLED:
                     self._handle_page_scroll_smooth(-1 if 'up' in cmd else 1)

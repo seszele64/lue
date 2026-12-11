@@ -25,6 +25,7 @@ class UIIcons:
     # Status icons
     PLAYING = "▶"
     PAUSED = "⏸"
+    SLEEP = "⏱"
     
     # Mode icons
     AUTO_SCROLL = "▼"
@@ -55,6 +56,7 @@ class UIColors:
     # Status colors
     PLAYING_STATUS = "green"
     PAUSED_STATUS = "yellow"
+    SLEEP_TIMER = "bright_cyan"   # Sleep-timer countdown chip and toast
     
     # Mode colors
     AUTO_SCROLL_ENABLED = "magenta"
@@ -855,6 +857,53 @@ def render_chapter_index_overlay(reader, width, height):
 
     return panel, min(60, width - 4), panel_height
 
+def _sleep_title_chip(label):
+    """Return ``(rich_markup, cell_width)`` for the sleep countdown chip.
+
+    ``label`` is the preformatted countdown (``MM:SS``/``H:MM:SS``) or ``None``
+    when the timer is off.  An empty markup string means "draw nothing".
+    """
+    if not label:
+        return ("", 0)
+    body = f"{ICONS.SLEEP} {label}"
+    markup = f"[{COLORS.SLEEP_TIMER}]{body}[/{COLORS.SLEEP_TIMER}]"
+    return (markup, Text(body).cell_len)
+
+
+def _render_sleep_toast(text, width, height):
+    """Render the transient sleep-timer toast as a positioned ANSI line.
+
+    The line is written on the last terminal row so it lands on top of the
+    panel border and any overlay, and is padded to the row's full width so it
+    replaces whatever was there.  Returns ``""`` when there is nothing to show.
+    """
+    if not text or width <= 1 or height <= 0:
+        return ""
+
+    # Leave the bottom-right cell untouched: filling it would arm the
+    # terminal's pending-wrap and can scroll the screen on some emulators.
+    row_width = width - 1
+    label = f"{ICONS.SLEEP} {text}"
+    body_width = Text(label).cell_len
+    if body_width > row_width:
+        label = label[:row_width]
+        body_width = Text(label).cell_len
+    pad = max(0, (row_width - body_width) // 2)
+
+    line = Text(" " * pad)
+    line.append(label, style=f"bold {COLORS.SLEEP_TIMER}")
+    line.append(" " * max(0, row_width - pad - body_width))
+
+    from .theme import get_console
+    console = get_console(width=width, height=1, force_terminal=True)
+    with console.capture() as capture:
+        console.print(line, end="", overflow="crop")
+    rendered = capture.get().rstrip("\n")
+    if not rendered:
+        return ""
+    return f"\033[{height};1H{rendered}"
+
+
 async def display_ui(reader):
     """Display the UI."""
     if reader.render_lock.locked():
@@ -863,7 +912,18 @@ async def display_ui(reader):
     async with reader.render_lock:
         try:
             width, height = get_terminal_size()
-            
+
+            # Sleep timer: countdown label + transient toast.  Defaults keep
+            # display_ui usable from callers that do not carry the state (and
+            # from the highlighting/unit tests' stand-in readers).
+            sleep_key, sleep_label, sleep_toast = (0, None, (0, None))
+            sleep_snapshot = getattr(reader, '_sleep_ui_snapshot', None)
+            if sleep_snapshot is not None:
+                try:
+                    sleep_key, sleep_label, sleep_toast = sleep_snapshot()
+                except Exception:  # noqa: BLE001 - never break a frame on this
+                    pass
+
             progress_percent = reader._calculate_ui_progress_percentage()
             rounded_scroll = round(reader.scroll_offset, 1)
             current_state = (
@@ -877,7 +937,9 @@ async def display_ui(reader):
                 # Add recent menu state to trigger updates
                 reader.show_recent_menu, reader.recent_menu_selection_idx,
                 # Add chapter index state to trigger updates
-                reader.show_chapter_index, reader.chapter_index_selection_idx
+                reader.show_chapter_index, reader.chapter_index_selection_idx,
+                # Sleep timer: countdown ticks once a second, toasts once each.
+                sleep_key
             )
             
             if reader.last_rendered_state == current_state and reader.last_terminal_size == (width, height):
@@ -941,18 +1003,24 @@ async def display_ui(reader):
                 
                 percentage_text = f"{int(progress_percent)}% {progress_bar}"
                 
-                available_width = width - len(percentage_text) - 6
+                sleep_chip, sleep_cells = _sleep_title_chip(sleep_label)
+                chip_space = sleep_cells + 1 if sleep_cells else 0
+                
+                available_width = width - len(percentage_text) - 6 - chip_space
                 
                 if len(reader.book_title) > available_width:
                     title_text = f"{reader.book_title[:available_width-3]}..."
                 else:
                     title_text = reader.book_title
                 
-                used_space = len(title_text) + len(percentage_text) + 2
+                used_space = len(title_text) + len(percentage_text) + 2 + chip_space
                 remaining_space = width - used_space - 6
                 connecting_line = ICONS.LINE_SEPARATOR_SHORT * max(0, remaining_space)
                 
-                progress_text = f"{title_text} {connecting_line} {percentage_text}"
+                if sleep_chip:
+                    progress_text = f"{title_text} {connecting_line} {sleep_chip} {percentage_text}"
+                else:
+                    progress_text = f"{title_text} {connecting_line} {percentage_text}"
                 
                 # Create a solid border line for the bottom
                 # Using a simple approach that matches mode 2 behavior
@@ -994,18 +1062,24 @@ async def display_ui(reader):
                 
                 percentage_text = f"{int(progress_percent)}% {progress_bar}"
                 
-                available_width = width - len(percentage_text) - 6
+                sleep_chip, sleep_cells = _sleep_title_chip(sleep_label)
+                chip_space = sleep_cells + 1 if sleep_cells else 0
+                
+                available_width = width - len(percentage_text) - 6 - chip_space
                 
                 if len(reader.book_title) > available_width:
                     title_text = f"{reader.book_title[:available_width-3]}..."
                 else:
                     title_text = reader.book_title
                 
-                used_space = len(title_text) + len(percentage_text) + 2
+                used_space = len(title_text) + len(percentage_text) + 2 + chip_space
                 remaining_space = width - used_space - 6
                 connecting_line = ICONS.LINE_SEPARATOR_SHORT * max(0, remaining_space)
                 
-                progress_text = f"{title_text} {connecting_line} {percentage_text}"
+                if sleep_chip:
+                    progress_text = f"{title_text} {connecting_line} {sleep_chip} {percentage_text}"
+                else:
+                    progress_text = f"{title_text} {connecting_line} {percentage_text}"
                 
                 subtitle = get_compact_subtitle(reader, width)
                 
@@ -1080,6 +1154,14 @@ async def display_ui(reader):
                     overlay += f"\033[{start_y + i + 1};{start_x + 1}H{line}"
 
                 full_output += overlay
+
+            # Sleep-timer toast: written last so it lands on the bottom row,
+            # on top of the panel border and any overlay.
+            toast_id, toast_text = sleep_toast
+            if toast_text:
+                toast_line = _render_sleep_toast(toast_text, width, height)
+                if toast_line:
+                    full_output += toast_line + '\033[H'
 
             sys.stdout.write(full_output)
             sys.stdout.flush()
