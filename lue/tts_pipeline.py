@@ -77,11 +77,17 @@ class TTSPipeline:
 
                 engine_name = getattr(self.reader.tts_model, 'name', 'unknown')
                 voice = getattr(self.reader.tts_model, 'voice', 'default')
+                # Read the variant live: settings such as the resolved locale
+                # or the opt-in timepoint path can change while the reader is
+                # running, and an entry generated under the old settings must
+                # not be reused for the new request.
+                model = self.reader.tts_model
                 self.cache = TTSCache(
                     cache_dir=config.TTS_CACHE_DIR,
                     max_size_bytes=config.TTS_CACHE_MAX_SIZE_BYTES,
                     engine_name=engine_name,
                     voice=voice,
+                    variant_getter=lambda: getattr(model, "cache_variant", "") or "",
                 )
                 self.cache_available = True
                 log.info("TTSCache initialized (engine=%s, voice=%s)", engine_name, voice)

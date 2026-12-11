@@ -72,6 +72,10 @@ TTS_VOICES = {
     # CapCut's built-in streaming voice. Matches the SDK's fallback resource
     # (7102355709945188865), so it works even when Voice.json is unavailable.
     "capcut": "BV074_streaming",
+    # Google Cloud TTS: a Chirp 3 HD voice; the locale is derived from the
+    # name (``en-US``).  The provider module is ``tts/google_cloud_tts.py``,
+    # so discovery also exposes it on the CLI as ``--tts google_cloud``.
+    "googlecloud": "en-US-Chirp3-HD-Aoede",
 }
 
 # Language codes for TTS models that require them
@@ -390,6 +394,47 @@ SPEECHIFY_TTS_MAX_RETRIES = max(min(_spc_retries_raw, 10), 0) if _spc_retries_ra
 # when the server sends one and is longer than this schedule.
 _spc_delay_raw = float(os.environ.get("LUE_SPEECHIFY_TTS_RETRY_BASE_DELAY", "1.0"))
 SPEECHIFY_TTS_RETRY_BASE_DELAY = max(_spc_delay_raw, 0.1) if _spc_delay_raw > 0 else 1.0
+
+# Google Cloud TTS settings (POST
+# https://texttospeech.googleapis.com/v1/text:synthesize)
+# The v1 endpoint accepts at most 5000 *bytes* of UTF-8 ``input.text`` per
+# request (Google documents the limit in bytes, not characters), so longer
+# text is chunked by the provider at sentence boundaries.
+GOOGLE_TTS_MAX_BYTES = 5000
+
+# Maximum simultaneous in-flight requests.  Cloud TTS quota is per project and
+# per minute, so a small pool is plenty; the semaphore keeps a burst of
+# sentence generations from tripping 429 quota errors.
+_ggl_conc_raw = _env_int("LUE_GOOGLE_TTS_MAX_CONCURRENT", 4)
+GOOGLE_TTS_MAX_CONCURRENT = max(min(_ggl_conc_raw, 16), 1) if _ggl_conc_raw >= 1 else 4
+
+# Per-request generation timeout (seconds).  Synthesis time scales with output
+# length at roughly 6-7 ms per input byte on Chirp 3: HD, so a full 5000-byte
+# chunk needs ~35 s; 90 s leaves headroom for network and queueing.
+_ggl_timeout_raw = _env_float("LUE_GOOGLE_TTS_TIMEOUT", 90.0)
+GOOGLE_TTS_TIMEOUT = max(_ggl_timeout_raw, 10.0) if _ggl_timeout_raw > 0 else 90.0
+
+# Maximum retry attempts for transient failures (timeouts, connection errors,
+# server errors, quota/rate limits).
+_ggl_retries_raw = _env_int("LUE_GOOGLE_TTS_MAX_RETRIES", 3)
+GOOGLE_TTS_MAX_RETRIES = max(min(_ggl_retries_raw, 10), 0) if _ggl_retries_raw >= 0 else 3
+
+# Base delay in seconds for exponential backoff.  Retry-After is honoured
+# when the server sends one and it is longer than this schedule.
+_ggl_delay_raw = _env_float("LUE_GOOGLE_TTS_RETRY_BASE_DELAY", 1.0)
+GOOGLE_TTS_RETRY_BASE_DELAY = max(_ggl_delay_raw, 0.1) if _ggl_delay_raw > 0 else 1.0
+
+# Opt-in native SSML `<mark>` timepoints.  Off by default: the default Chirp 3
+# HD voices do not support `<mark>` (and Chirp-HD/Studio voices either ignore
+# it or do not support SSML at all), so enabling this without selecting a
+# compatible Standard/WaveNet/Neural2/News voice would only add markup to a
+# request.  When enabled for a compatible voice, the provider uses the
+# `v1beta1/text:synthesize` route (the v1 route has no `enableTimePointing`
+# field) and returns word-level boundaries from the same response as the audio
+# -- no second billed request.  If Google omits or partially returns the marks,
+# the provider discards them and the existing duration-based timing fallback
+# runs instead.
+GOOGLE_TTS_WORD_TIMEPOINTS = _env_bool("LUE_GOOGLE_TTS_WORD_TIMEPOINTS", False)
 
 # TTS pipeline UI settings
 SHOW_BUFFER_STATUS = os.environ.get("LUE_SHOW_BUFFER_STATUS", "").lower() in ("1", "true", "yes")

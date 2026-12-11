@@ -18,6 +18,7 @@ TTS_VOICES = {
     "speechify": "wren",          # Default Speechify voice
     "gtts": "en",                 # Default gTTS language code (or set LUE_GTTS_LANG)
     "capcut": "BV074_streaming",  # Default CapCut streaming voice
+    "googlecloud": "en-US-Chirp3-HD-Aoede",  # Default Google Cloud (Chirp 3: HD) voice
 }
 
 # Language settings for TTS models
@@ -964,3 +965,178 @@ Lue serialises its own requests through a semaphore defaulting to **1**, so the 
 - **English by default**: `simba-3.2` is English-only. Switch `LUE_SPEECHIFY_TTS_MODEL=simba-3.0` for German, Spanish, French, Italian or Brazilian Portuguese.
 - **Rate limits**: The free plan allows 1 request/second and 1 simultaneous request. Rate-limit (`429`) responses are retried with exponential backoff, honouring `Retry-After`.
 - **Usage costs**: Every uncached sentence is a billed API call. The TTS cache avoids re-generating already-heard sentences.
+
+***
+
+### Google Cloud TTS (Chirp 3: HD)
+
+Google Cloud TTS calls the Cloud Text-to-Speech REST route
+`POST https://texttospeech.googleapis.com/v1/text:synthesize`, authenticated
+with an **API key** sent as the `key` query parameter. Audio comes back as
+base64 `audioContent`, which Lue decodes to MP3. The default voice is
+`en-US-Chirp3-HD-Aoede` — a **Chirp 3: HD** voice, Google's most natural
+English generation.
+
+#### Setup
+
+1. In the Google Cloud console, enable the **Cloud Text-to-Speech API** for a
+   project with billing enabled, then create an **API key** (APIs & Services →
+   Credentials → Create credentials → API key). Restrict the key to the
+   Text-to-Speech API.
+2. Set the key: `export LUE_GOOGLE_TTS_API_KEY='your-key'`
+   (`GOOGLE_CLOUD_TTS_API_KEY` is accepted as a fallback.)
+3. Install the dependency: `pip install lue[googlecloud]` (or `pip install httpx`)
+4. Use with: `lue book.epub --tts google_cloud`
+
+The provider is discovered from its module name (`lue/tts/google_cloud_tts.py`),
+so the CLI token is `google_cloud`; its canonical name is `googlecloud`, which
+is the key used in `TTS_VOICES` and in Lue's logs. The locale sent to Google
+(`languageCode`) is derived from the voice name — `en-GB-Chirp3-HD-Aoede`
+becomes `en-GB` — and can be forced with `LUE_GOOGLE_TTS_LANGUAGE_CODE`.
+
+#### Available Voices
+
+Press `V` in the reader to browse the **live** Google catalogue (fetched from
+`GET /v1/voices` with the same API key, cached in `voices.json`). It lists
+every voice this integration can synthesise — over 2,000 entries across 60+
+locales at the time of writing — sorted by locale then name.
+
+The API also returns 30 **bare** Gemini speaker names (`Achernar`, `Aoede`,
+`Kore`, …). Those are deliberately excluded from the picker and must not be
+used with `--voice`: they require a `modelName` field in the synthesis
+request, which Lue does not send, so selecting one would only fail. Every
+usable Google voice carries a BCP-47 locale prefix (`en-US-…`, `cmn-CN-…`).
+
+Chirp 3: HD English voices are named `<locale>-Chirp3-HD-<voice>`. Four
+English locales are verified with Lue:
+
+| Locale | Example |
+| :--- | :--- |
+| `en-US` (American English) | `en-US-Chirp3-HD-Aoede` (default) |
+| `en-GB` (British English) | `en-GB-Chirp3-HD-Aoede` |
+| `en-AU` (Australian English) | `en-AU-Chirp3-HD-Aoede` |
+| `en-IN` (Indian English) | `en-IN-Chirp3-HD-Aoede` |
+
+Each locale offers the same 30 voice names, i.e. **120 combinations** — pick a
+locale prefix and a name from this table:
+
+| Voice | Voice | Voice |
+| :--- | :--- | :--- |
+| Achernar | Achird | Algenib |
+| Algieba | Alnilam | **Aoede** (default) |
+| Autonoe | Callirrhoe | Charon |
+| Despina | Enceladus | Erinome |
+| Fenrir | Gacrux | Iapetus |
+| Kore | Laomedeia | Leda |
+| Orus | Puck | Pulcherrima |
+| Rasalgethi | Sadachbia | Sadaltager |
+| Schedar | Sulafat | Umbriel |
+| Vindemiatrix | Zephyr | Zubenelgenubi |
+
+Select a voice with `--voice`, e.g.
+`lue book.epub --tts google_cloud --voice en-GB-Chirp3-HD-Kore`, or change the
+default in `TTS_VOICES["googlecloud"]`. Google publishes the full voice list
+(including other languages) at
+<https://cloud.google.com/text-to-speech/docs/chirp3-hd>.
+
+#### Configuration
+
+| Environment variable | Default | Description |
+| :--- | :--- | :--- |
+| `LUE_GOOGLE_TTS_API_KEY` | *(required)* | Google Cloud API key (restricted to Text-to-Speech) |
+| `GOOGLE_CLOUD_TTS_API_KEY` | *(unset)* | Fallback variable read when the one above is empty |
+| `LUE_GOOGLE_TTS_LANGUAGE_CODE` | derived from the voice | Forces `languageCode` (e.g. `en-GB`) |
+| `LUE_GOOGLE_TTS_BASE_URL` | `https://texttospeech.googleapis.com` | API base URL |
+| `LUE_GOOGLE_TTS_MAX_CONCURRENT` | `4` | Max simultaneous requests (1–16) |
+| `LUE_GOOGLE_TTS_TIMEOUT` | `90` | Per-request timeout (seconds); a full 5000-byte chunk takes ~35 s to synthesise |
+| `LUE_GOOGLE_TTS_MAX_RETRIES` | `3` | Max retries for transient failures |
+| `LUE_GOOGLE_TTS_RETRY_BASE_DELAY` | `1.0` | Base backoff delay (seconds); `Retry-After` is honoured |
+| `LUE_GOOGLE_TTS_WORD_TIMEPOINTS` | `false` | Opt-in SSML `<mark>` word timing; only Standard, WaveNet, Neural2 and News voices support it |
+
+Chunk size (5000 bytes, see below) lives in `lue/config.py` as
+`GOOGLE_TTS_MAX_BYTES`.
+
+#### Pricing
+
+Billed per character sent for synthesis. Spaces and newlines count, and every
+SSML tag except `<mark>` counts too (Google's documented rule):
+
+| Model tier | Free monthly | Price after the free tier |
+| :--- | :--- | :--- |
+| **Chirp 3: HD** (default) | 1 million characters | US$30 per 1 million characters |
+| Neural2 / Polyglot | 1 million characters | US$16 per 1 million characters |
+| Standard / WaveNet | 4 million characters | US$4 per 1 million characters |
+| Studio | 1 million characters | US$160 per 1 million characters |
+
+Billing must be enabled on the project even to use the free tier. For
+reference, a typical eBook chapter (5,000 words ≈ 30,000 characters) costs
+about **$0.90** with Chirp 3: HD after the free tier. Sentences already in the
+TTS cache are not re-billed. Check
+<https://cloud.google.com/text-to-speech/pricing> for current rates.
+
+#### Limits
+
+| Limit | Value |
+| :--- | :--- |
+| Input per request | 5000 **bytes** of UTF-8 text |
+| Requests per minute (default project quota) | 1000 |
+| Audio encoding | MP3 (`audioEncoding: MP3`) |
+
+Lue measures each chunk after UTF-8 encoding (so accented or CJK text cannot
+overflow the byte limit), splits at sentence boundaries, and concatenates the
+MP3 segments.
+
+#### Word-level timing
+
+By default the `/v1/text:synthesize` response contains audio only, so Lue uses
+its estimated word schedule (approximate). Native word boundaries are available
+when **both** of these are true:
+
+1. `LUE_GOOGLE_TTS_WORD_TIMEPOINTS=1` is set, and
+2. the selected voice belongs to a family that documents SSML `<mark>`:
+   **Standard**, **WaveNet**, **Neural2** or **News**.
+
+```bash
+export LUE_GOOGLE_TTS_WORD_TIMEPOINTS=1
+lue book.epub --tts google_cloud --voice en-US-Wavenet-D
+```
+
+The provider then sends one `v1beta1/text:synthesize` request per chunk with
+`enableTimePointing: ["SSML_MARK"]`. The audio **and** the marks come back in
+that single response, so word timing adds no second request. Google exempts
+`<mark>` tags from billing, but not the rest of the SSML: the `<speak>` wrapper
+and XML escaping add a few billable characters per chunk. Chirp 3: HD (the
+default voice), Chirp HD, Studio, Polyglot and unknown/new families cannot
+return marks even with the flag set — Google either rejects `<mark>` for them
+or does not support SSML at all — so they keep the estimated word highlight.
+
+Marks are validated before they are used. A chunk whose marks are missing,
+partial, duplicated, out of range, non-finite or non-monotonic is discarded as
+a whole (the audio is kept) and the estimator supplies its schedule, so a
+Google hiccup costs highlighting precision, never playback. Multi-chunk text
+offsets each chunk by the measured duration of the preceding segment.
+
+#### Limitations
+
+- **Native word timing is opt-in and voice-limited**: the default `v1` route
+  returns audio only. Native word boundaries need
+  `LUE_GOOGLE_TTS_WORD_TIMEPOINTS=1` and a Standard, WaveNet, Neural2 or News
+  voice. The shipped default voice (`en-US-Chirp3-HD-Aoede`) cannot return
+  marks, so it uses the estimated word highlight (approximate) unless you set
+  `LUE_ESTIMATED_WORD_HIGHLIGHT=0` for sentence-level highlighting.
+- **Internet and billing required**: every uncached sentence is a billed API
+  call, and the project must have billing enabled.
+- **5000-byte limit**: handled transparently by chunking, but very long
+  sentences are split at whitespace if no sentence boundary fits.
+- **Rate limits**: 429 (quota exceeded) and 5xx responses are retried with
+  jittered exponential backoff, honouring `Retry-After`; 400/401/403 are
+  terminal and surface as an error.
+- **Bare Gemini speaker names are not selectable**: `Achernar`, `Aoede`, `Kore`
+  and the other 27 bare names are listed by the API but need `modelName` in the
+  synthesis request, which this provider does not send. Use the locale-prefixed
+  form instead (`en-US-Chirp3-HD-Aoede`), which is what the picker lists.
+- **Catalogue needs the same key**: opening `V` on Google Cloud requires
+  `LUE_GOOGLE_TTS_API_KEY` (or `GOOGLE_CLOUD_TTS_API_KEY`). Without it the
+  overlay names the variable to set; a previously cached list, if any, stays
+  selectable.
+
