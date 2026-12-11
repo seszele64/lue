@@ -3,7 +3,9 @@ import os
 import sys
 import platform
 import re
+from functools import lru_cache
 from rich.console import Console
+from rich.style import Style
 from rich.text import Text
 from rich.panel import Panel
 from rich.table import Table
@@ -137,6 +139,75 @@ COLORS = UIColors()
 # COLORS.apply_black_theme()
 # COLORS.apply_white_theme()
 
+# ── Highlight style resolution ─────────────────────────────────────────────
+WORD_STYLE_SPECS = {
+    "off": None,
+    "bold": ("WORD_HIGHLIGHT", "replace"),
+    "background": ("WORD_HIGHLIGHT_STANDOUT", "replace"),
+    "underline": ("WORD_HIGHLIGHT_UNDERLINE", "merge"),
+    "reverse": ("WORD_HIGHLIGHT_REVERSE", "replace"),
+    "outline": ("WORD_HIGHLIGHT_OUTLINE", "replace"),
+}
+SENTENCE_STYLE_TOKENS = {
+    "off": None,
+    "bold": "TEXT_HIGHLIGHT",
+    "background": "TEXT_HIGHLIGHT_BACKGROUND",
+    "underline": "TEXT_HIGHLIGHT_UNDERLINE",
+    "reverse": "TEXT_HIGHLIGHT_REVERSE",
+    "outline": "TEXT_HIGHLIGHT_OUTLINE",
+}
+
+@lru_cache(maxsize=None)
+def _parse_style(style_str):
+    """Parse a Rich style string into a :class:`~rich.style.Style` (cached)."""
+    return Style.parse(style_str)
+
+def _coerce_style(style):
+    if isinstance(style, Style):
+        return style
+    if not style:
+        return Style()
+    return _parse_style(str(style))
+
+def compose_styles(base_style, override):
+    return _coerce_style(base_style) + _coerce_style(override)
+
+def resolve_sentence_token(style_name):
+    attr = SENTENCE_STYLE_TOKENS.get(style_name)
+    if attr is None:
+        return None
+    return getattr(COLORS, attr, None)
+
+def resolve_word_style(style_name, base_style):
+    spec = WORD_STYLE_SPECS.get(style_name)
+    if spec is None:
+        return None
+    attr, action = spec
+    token = getattr(COLORS, attr, None)
+    if not token:
+        return None
+    if action == "merge":
+        return compose_styles(base_style, token)
+    return _parse_style(token)
+
+def effective_word_highlight_mode(reader):
+    """Word-highlight mode to paint for *reader*.
+
+    The reader owns the estimated-schedule policy (a timing-less provider, or a
+    single segment synthesised by the estimator) so the renderer must ask it
+    instead of reading ``config.WORD_HIGHLIGHT_MODE`` directly.  The estimate is
+    shown by default, but an explicit ``LUE_ESTIMATED_WORD_HIGHLIGHT=0`` can
+    withhold it per provider or per clip; asking the reader keeps that decision
+    in one place and lets a voice change repaint with the narration.
+
+    Stand-in readers used by the unit tests predate the hook; fall back to the
+    global preference for them so a frame can never fail over this.
+    """
+    resolver = getattr(reader, "effective_word_highlight_mode", None)
+    if callable(resolver):
+        return resolver()
+    return getattr(config, "WORD_HIGHLIGHT_MODE", 0)
+
 def get_terminal_size():
     """Get terminal size."""
     try:
@@ -240,7 +311,7 @@ def get_current_word(reader):
     except (AttributeError, IndexError):
         return ""
 
-    fallback_words = [token for token in sentence.split() if re.search(r'[a-zA-Z0-9]', token)]
+    fallback_words = content_parser.sentence_words(sentence)
     return fallback_words[0] if fallback_words else ""
 
 
@@ -286,9 +357,11 @@ def iter_highlight_units(sentence: str, ui_word_idx: int):
     """Yield ``(token, is_current)`` for each whitespace token in ``sentence``.
 
     ``reader.ui_word_idx`` indexes ``reader.current_sentence_words``, which
-    holds one entry per whitespace-delimited token containing an ASCII
-    alphanumeric character. A token is therefore the unit of timing and must
-    advance the highlight index exactly once.
+    holds one entry per speakable token (``content_parser.sentence_words``).
+    A token is therefore the unit of timing and must advance the highlight
+    index exactly once; the predicate here must be the same one the reader
+    used to build the list, hence the call to ``is_speakable_for_tts`` rather
+    than a re-implemented character class.
 
     Splitting tokens on hyphens or em dashes (``get-rich-quick`` -> ``get``,
     ``rich``, ``quick``) inflates the counter, so the index space grows wider
@@ -298,7 +371,7 @@ def iter_highlight_units(sentence: str, ui_word_idx: int):
     """
     index = 0
     for token in sentence.lstrip().split():
-        if re.search(r"[a-zA-Z0-9]", token):
+        if content_parser.is_speakable_for_tts(token):
             yield token, index == ui_word_idx
             index += 1
         else:
@@ -336,19 +409,30 @@ def get_visible_content(reader):
         paragraph = reader.chapters[reader.ui_chapter_idx][reader.ui_paragraph_idx]
         sentences = content_parser.split_into_sentences(paragraph)
         highlighted_text = Text(justify="left", no_wrap=False)
+        word_mode = effective_word_highlight_mode(reader)
 
         for sent_idx, sentence in enumerate(sentences):
             is_current_sentence = sent_idx == reader.ui_sentence_idx
             
             # Determine the base style for this sentence
+            base_style = COLORS.TEXT_NORMAL
             if is_current_sentence and config.SENTENCE_HIGHLIGHTING_ENABLED:
-                base_style = COLORS.TEXT_HIGHLIGHT
-            else:
-                base_style = COLORS.TEXT_NORMAL
-            
+                sentence_token = resolve_sentence_token("bold")
+                if sentence_token is not None:
+                    base_style = sentence_token
+
+            # Resolve the word style up-front; ``None`` disables word highlighting
+            word_style = None
+            if is_current_sentence and hasattr(reader, 'ui_word_idx'):
+                style_name = {
+                    0: "off",
+                    1: "bold",
+                    2: "background",
+                }.get(word_mode, "bold")
+                word_style = resolve_word_style(style_name, base_style)
+
             # Apply word-level highlighting if enabled and this is the current sentence
-            if (is_current_sentence and config.WORD_HIGHLIGHT_MODE > 0 and 
-                hasattr(reader, 'ui_word_idx')):
+            if word_style is not None:
                 
                 # Preserve leading whitespace from the sentence, which contains paragraph indentation
                 leading_whitespace = ""
@@ -362,9 +446,6 @@ def get_visible_content(reader):
                 
                 # Split sentence into tokens (preserving all original text)
                 units = list(iter_highlight_units(sentence, reader.ui_word_idx))
-                word_style = (COLORS.WORD_HIGHLIGHT_STANDOUT
-                              if config.WORD_HIGHLIGHT_MODE == 2
-                              else COLORS.WORD_HIGHLIGHT)
                 
                 for token_idx, (token, is_current) in enumerate(units):
                     highlighted_text.append(
@@ -877,7 +958,12 @@ async def display_ui(reader):
                 # Add recent menu state to trigger updates
                 reader.show_recent_menu, reader.recent_menu_selection_idx,
                 # Add chapter index state to trigger updates
-                reader.show_chapter_index, reader.chapter_index_selection_idx
+                reader.show_chapter_index, reader.chapter_index_selection_idx,
+                # Highlight style state: toggles repaint while paused, and the
+                # effective (gated) mode changes when the live segment's
+                # provenance does, so the frame must follow the reader.
+                effective_word_highlight_mode(reader),
+                config.SENTENCE_HIGHLIGHTING_ENABLED,
             )
             
             if reader.last_rendered_state == current_state and reader.last_terminal_size == (width, height):
@@ -1086,71 +1172,6 @@ async def display_ui(reader):
             
         except (IndexError, ValueError):
             pass
-
-def _get_highlightable_words(sentence: str) -> list[str]:
-    """
-    Get list of words that should be considered for highlighting.
-    
-    This function filters out tokens that contain only punctuation/non-alphanumeric
-    characters, which should not be counted as words for highlighting timing.
-    
-    Args:
-        sentence: The sentence to process
-        
-    Returns:
-        List of words that should be highlighted
-    """
-    # Split on whitespace to get tokens
-    tokens = sentence.lstrip().split()
-    
-    # Filter out tokens that contain only punctuation/non-alphanumeric characters
-    words = [token for token in tokens if re.search(r'[a-zA-Z0-9]', token)]
-    
-    return words
-
-def _should_token_be_highlighted(token: str) -> bool:
-    """
-    Determine if a token should be highlighted as a word.
-    
-    Args:
-        token: The token to evaluate
-        
-    Returns:
-        True if token should be highlighted, False otherwise
-    """
-    return bool(re.search(r'[a-zA-Z0-9]', token))
-
-
-def _extract_core_word(token: str) -> str:
-    """
-    Extract the core word from a token by removing surrounding punctuation.
-    
-    This function is more robust than simple strip() as it handles nested
-    punctuation and preserves internal punctuation like contractions.
-    
-    Args:
-        token: The token to process
-        
-    Returns:
-        The core word without surrounding punctuation
-    """
-    if not token:
-        return token
-    
-    # Remove leading punctuation
-    start = 0
-    while start < len(token) and not token[start].isalnum():
-        start += 1
-    
-    # Remove trailing punctuation
-    end = len(token) - 1
-    while end >= start and not token[end].isalnum():
-        end -= 1
-    
-    if start <= end:
-        return token[start:end + 1]
-    else:
-        return ""
 
 def format_key_for_display(key):
     """Convert control characters to caret notation for UI display."""

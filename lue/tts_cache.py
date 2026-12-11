@@ -13,9 +13,21 @@ import os
 import shutil
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Optional, Dict, Any
+from typing import Callable, Optional, Dict, Any
+
+from .timing_calculator import timing_has_measured_duration
 
 log = logging.getLogger(__name__)
+
+#: Version of the duration measurement written into each sidecar.
+#:
+#: Version 2 is the frame-sum probe in :func:`lue.audio.get_audio_duration`.
+#: Sidecars written before it claim ``duration_source == "provided"`` while
+#: carrying the container's header estimate, which for a concatenated MP3 can
+#: be seconds short of the real audio.  A hit from such a sidecar is marked
+#: ``stale_duration`` so the consumer re-measures the clip once and rewrites
+#: the entry; after that the stamp makes cache hits probe-free again.
+_DURATION_PROBE_VERSION = 2
 
 
 @dataclass
@@ -24,6 +36,9 @@ class CacheHit:
     audio_path: str
     timing_info: dict
     duration: float
+    #: ``True`` when the sidecar's measured duration predates the frame-sum
+    #: probe and must be re-validated against the cached audio before use.
+    stale_duration: bool = False
 
 
 class TTSCache:
@@ -123,11 +138,27 @@ class TTSCache:
             timing_info = sidecar.get("timing_info", {})
             duration = timing_info.get("total_duration", 0.0)
 
+            # A measured duration from an old sidecar is a header estimate,
+            # not a measurement (see ``_DURATION_PROBE_VERSION``).  Flag it so
+            # the caller can re-measure once instead of pacing the sentence
+            # from a number that can be seconds wrong.  Payloads without a
+            # measured duration are probed by the caller anyway.
+            try:
+                stored_version = int(sidecar.get("probe_version", 1))
+            except (TypeError, ValueError):
+                stored_version = 1
+            stale_duration = (
+                isinstance(timing_info, dict)
+                and timing_has_measured_duration(timing_info)
+                and stored_version < _DURATION_PROBE_VERSION
+            )
+
             log.debug("Cache HIT: '%s...'", text_preview)
             return CacheHit(
                 audio_path=audio_path,
                 timing_info=timing_info,
                 duration=duration,
+                stale_duration=stale_duration,
             )
 
         except Exception as e:
@@ -170,6 +201,9 @@ class TTSCache:
                 "timing_info": timing_info,
                 "engine": self.engine_name,
                 "voice": self.voice,
+                # Stamped so a later lookup knows the stored duration came
+                # from the frame-sum probe and does not need re-measuring.
+                "probe_version": _DURATION_PROBE_VERSION,
             }
             sidecar_tmp = sidecar_dest + ".tmp"
             with open(sidecar_tmp, "w", encoding="utf-8") as fh:

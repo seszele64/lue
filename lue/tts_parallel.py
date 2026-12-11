@@ -15,6 +15,12 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from . import config, content_parser
+from .timing_calculator import (
+    process_tts_timing_data,
+    timing_has_measured_duration,
+    timing_native_word_timings,
+    timing_total_duration,
+)
 
 log = logging.getLogger(__name__)
 
@@ -22,6 +28,136 @@ log = logging.getLogger(__name__)
 
 _DEFAULT_MAX_CONCURRENT = 3
 _POP_TIMEOUT = 1.0
+
+
+async def _probe_duration(file_path: str) -> Optional[float]:
+    """Return *file_path*'s measured duration via ffprobe, or ``None``.
+
+    Delegates to :func:`lue.audio.get_audio_duration`, the single source of
+    truth: it normalises unusable output (``N/A``, ``nan``, empty) to ``None``
+    and sums decoded MP3 frames, so a concatenated/VBR file cannot report a
+    header estimate seconds short of the audio a player actually produces.
+    """
+    from .audio import get_audio_duration
+
+    try:
+        measured = await get_audio_duration(file_path)
+    except Exception:  # noqa: BLE001 - a probe failure is a miss, not an error
+        return None
+    if measured is None:
+        return None
+    return timing_total_duration({"total_duration": measured})
+
+
+async def _revalidate_cached_duration(
+    timing_info: dict,
+    sanitized: str,
+    audio_path: str,
+) -> tuple[float, dict, bool]:
+    """Re-measure a stale cached duration and say whether it was verified.
+
+    A sidecar written before the frame-sum probe carries a header estimate
+    stamped as a measurement (see :attr:`lue.tts_cache.CacheHit.
+    stale_duration`).  Returning ``(duration, timing_info, verified)`` keeps
+    the caller honest about *stamping*:
+
+    * ``verified`` is ``True`` only when the probe actually produced a
+      measurement.  Then the sidecar may be rewritten, which stamps it with
+      the current probe version and makes later hits probe-free.
+    * A failed probe (``None``/``0``) returns the stored payload unchanged with
+      ``verified`` ``False``.  Rewriting it then would falsely mark the entry
+      as re-measured, so the next hit would trust a number that was never
+      checked -- exactly the bug this function exists to prevent.  The entry
+      stays stale and is retried later (the file may still be unreadable).
+
+    Agreeing measurements are reported as verified without rebuilding, so a
+    false alarm costs one probe and nothing else.  A real disagreement
+    re-derives the schedule against the measured length.
+    """
+    stored = timing_total_duration(timing_info) or 0.0
+    measured = await _probe_duration(audio_path)
+    if measured is None or measured <= 0:
+        return stored, timing_info, False
+
+    from .audio import durations_agree
+
+    if durations_agree(measured, stored):
+        return stored, timing_info, True
+    log.debug(
+        "Cached duration %.3fs disagrees with the measured %.3fs for "
+        "'%s...'; re-deriving the schedule",
+        stored, measured, sanitized[:50],
+    )
+    return measured, process_tts_timing_data(
+        sanitized, timing_native_word_timings(timing_info), measured
+    ), True
+
+
+async def _resolve_duration(
+    timing_info: dict,
+    sanitized: str,
+    audio_path: str,
+    *,
+    revalidate: bool = False,
+) -> tuple[float, dict]:
+    """Resolve a queue-item duration and a self-consistent timing dict.
+
+    An estimator payload (``{}``, no usable ``total_duration``, or
+    ``duration_source`` "estimated"/"unknown") must not have its 0.3 s/word
+    guess adopted as the clip length.  Probe the audio file instead and, when a
+    measurement is obtained, re-derive the schedule against it so the returned
+    duration and ``timing_info["total_duration"]`` agree.  The measurement only
+    fills in the *length*: a payload with provider word timings keeps them,
+    while a synthetic (estimated/unknown) schedule is rebuilt -- see
+    :func:`timing_native_word_timings`.  When the probe yields nothing, a
+    payload with a usable ``total_duration`` is kept as-is (the existing
+    fallback) and one without it is re-derived from its own boundaries so the
+    queue item never gets a fabricated zero length; legacy cache sidecars
+    without ``duration_source`` are trusted unchanged.
+
+    ``revalidate`` is for cache hits whose sidecar claims a measured duration
+    written before the frame-sum probe (:attr:`lue.tts_cache.CacheHit.
+    stale_duration`).  Such a payload is probed once more; when the real length
+    disagrees, the schedule is re-derived against the measurement and a new
+    payload is returned.  Agreeing measurements are trusted without rebuilding,
+    so a false alarm costs one probe and nothing else.  Callers that need to
+    know whether the sidecar may be rewritten must use
+    :func:`_revalidate_cached_duration` directly: this wrapper drops that bit,
+    and a failed probe therefore looks like an agreeing one here.
+
+    Returns:
+        ``(duration, timing_info)``.  A rebuilt payload is a *new* dict;
+        ``timing_info`` is returned unchanged (same object) whenever it is
+        trusted.
+    """
+    if timing_has_measured_duration(timing_info):
+        if not revalidate:
+            return timing_total_duration(timing_info) or 0.0, timing_info
+        duration, resolved, _verified = await _revalidate_cached_duration(
+            timing_info, sanitized, audio_path
+        )
+        return duration, resolved
+
+    measured = await _probe_duration(audio_path)
+    if measured is not None and measured > 0:
+        return measured, process_tts_timing_data(
+            sanitized, timing_native_word_timings(timing_info), measured
+        )
+
+    if timing_info:
+        stored = timing_total_duration(timing_info)
+        if stored is not None:
+            return stored, timing_info
+        # Non-empty but without a usable length: keep the provider's own
+        # boundaries and let the calculator derive the bound from the last
+        # word end, instead of reporting a queue duration of zero.
+        info = process_tts_timing_data(
+            sanitized, timing_native_word_timings(timing_info), None
+        )
+        return timing_total_duration(info) or 0.0, info
+
+    info = process_tts_timing_data(sanitized, [], 0.0)
+    return timing_total_duration(info) or 0.0, info
 
 
 # ---------------------------------------------------------------------------
@@ -40,6 +176,8 @@ class _GenerationResult:
         duration: Length of the generated audio in seconds.
         timing_info: Dict with ``word_timings``, ``total_duration``, etc.
         success: ``True`` if generation completed without error.
+        skipped: ``True`` when the text held nothing speakable and generation
+            was intentionally bypassed (no semaphore, cache, or temp file).
     """
 
     sentence_idx: tuple
@@ -47,6 +185,7 @@ class _GenerationResult:
     duration: float
     timing_info: dict
     success: bool
+    skipped: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -354,16 +493,61 @@ class ParallelTTSGen:
         """
         sanitized = content_parser.sanitize_text_for_tts(text)
 
+        # --- Nothing speakable: skip without touching semaphore/cache ----
+        if not content_parser.is_speakable_for_tts(sanitized):
+            log.debug("Skipping unspeakable text: '%s...'", text[:50])
+            await self._buffer.submit(
+                _GenerationResult(
+                    sentence_idx=sentence_idx,
+                    audio_path="",
+                    duration=0.0,
+                    timing_info={},
+                    success=False,
+                    skipped=True,
+                ),
+                index=order_idx,
+            )
+            return
+
         # --- Cache check (BEFORE semaphore) ------------------------------
         if self._cache is not None:
             try:
                 hit = self._cache.lookup(sanitized)
                 if hit is not None:
+                    revalidate = bool(getattr(hit, "stale_duration", False))
+                    verified = False
+                    if revalidate:
+                        # Probed once, and only a successful probe may rewrite
+                        # the sidecar: a failed one must not stamp the entry as
+                        # verified (see _revalidate_cached_duration).
+                        (
+                            duration,
+                            timing_info,
+                            verified,
+                        ) = await _revalidate_cached_duration(
+                            hit.timing_info, sanitized, hit.audio_path
+                        )
+                    else:
+                        duration, timing_info = await _resolve_duration(
+                            hit.timing_info, sanitized, hit.audio_path
+                        )
+                    if verified:
+                        # Rewrite the sidecar with the measured length (and the
+                        # probe-version stamp) so this entry is probed once,
+                        # not on every hit.
+                        try:
+                            self._cache.store(
+                                sanitized, hit.audio_path, timing_info
+                            )
+                        except Exception:
+                            log.warning(
+                                "Cache refresh failed for '%s...'", text[:50]
+                            )
                     result = _GenerationResult(
                         sentence_idx=sentence_idx,
                         audio_path=hit.audio_path,
-                        duration=hit.duration,
-                        timing_info=hit.timing_info,
+                        duration=duration,
+                        timing_info=timing_info,
                         success=True,
                     )
                     await self._buffer.submit(result, index=order_idx)
@@ -402,36 +586,13 @@ class ParallelTTSGen:
                 else:
                     await tts.generate_audio(sanitized, temp_path)
 
-                # Determine duration
-                if timing_info:
-                    duration = timing_info.get("total_duration", 0.0)
-                if not duration or duration <= 0:
-                    import subprocess
-
-                    try:
-                        proc = await asyncio.create_subprocess_exec(
-                            "ffprobe",
-                            "-v",
-                            "error",
-                            "-show_entries",
-                            "format=duration",
-                            "-of",
-                            "default=noprint_wrappers=1:nokey=1",
-                            temp_path,
-                            stdout=asyncio.subprocess.PIPE,
-                            stderr=subprocess.DEVNULL,
-                        )
-                        stdout, _ = await proc.communicate()
-                        if proc.returncode == 0:
-                            duration = float(stdout.decode().strip())
-                    except Exception:
-                        pass
-
-                # Fallback timing_info if still missing
-                if not timing_info:
-                    from .timing_calculator import process_tts_timing_data
-
-                    timing_info = process_tts_timing_data(text, [], duration)
+                # Duration and timing payload must describe one length: a
+                # provider's estimated schedule is re-estimated here against
+                # the measured file, while an unmeasurable file keeps the
+                # existing payload (fallback).
+                duration, timing_info = await _resolve_duration(
+                    timing_info, sanitized, temp_path
+                )
 
                 # Store in cache
                 if self._cache is not None and timing_info:
@@ -512,16 +673,53 @@ class ParallelTTSGen:
         """
         sanitized = content_parser.sanitize_text_for_tts(text)
 
+        # --- Nothing speakable: nothing to generate ----------------------
+        if not content_parser.is_speakable_for_tts(sanitized):
+            log.debug("Skipping unspeakable text: '%s...'", text[:50])
+            return _GenerationResult(
+                sentence_idx=sentence_idx,
+                audio_path="",
+                duration=0.0,
+                timing_info={},
+                success=False,
+                skipped=True,
+            )
+
         # --- Cache check -------------------------------------------------
         if self._cache is not None:
             try:
                 hit = self._cache.lookup(sanitized)
                 if hit is not None:
+                    revalidate = bool(getattr(hit, "stale_duration", False))
+                    verified = False
+                    if revalidate:
+                        # See the worker above: only a successful re-measurement
+                        # may stamp the sidecar as verified.
+                        (
+                            duration,
+                            timing_info,
+                            verified,
+                        ) = await _revalidate_cached_duration(
+                            hit.timing_info, sanitized, hit.audio_path
+                        )
+                    else:
+                        duration, timing_info = await _resolve_duration(
+                            hit.timing_info, sanitized, hit.audio_path
+                        )
+                    if verified:
+                        try:
+                            self._cache.store(
+                                sanitized, hit.audio_path, timing_info
+                            )
+                        except Exception:
+                            log.warning(
+                                "Cache refresh failed for '%s...'", text[:50]
+                            )
                     return _GenerationResult(
                         sentence_idx=sentence_idx,
                         audio_path=hit.audio_path,
-                        duration=hit.duration,
-                        timing_info=hit.timing_info,
+                        duration=duration,
+                        timing_info=timing_info,
                         success=True,
                     )
             except Exception:
@@ -555,35 +753,12 @@ class ParallelTTSGen:
             else:
                 await tts.generate_audio(sanitized, temp_path)
 
-            # Duration
-            if timing_info:
-                duration = timing_info.get("total_duration", 0.0)
-            if not duration or duration <= 0:
-                import subprocess
-
-                try:
-                    proc = await asyncio.create_subprocess_exec(
-                        "ffprobe",
-                        "-v",
-                        "error",
-                        "-show_entries",
-                        "format=duration",
-                        "-of",
-                        "default=noprint_wrappers=1:nokey=1",
-                        temp_path,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=subprocess.DEVNULL,
-                    )
-                    stdout, _ = await proc.communicate()
-                    if proc.returncode == 0:
-                        duration = float(stdout.decode().strip())
-                except Exception:
-                    pass
-
-            if not timing_info:
-                from .timing_calculator import process_tts_timing_data
-
-                timing_info = process_tts_timing_data(text, [], duration)
+            # Duration and timing payload must describe one length (see the
+            # parallel worker above): measured when possible, otherwise keep
+            # the provider payload as the fallback.
+            duration, timing_info = await _resolve_duration(
+                timing_info, sanitized, temp_path
+            )
 
             # Cache store
             if self._cache is not None and timing_info:

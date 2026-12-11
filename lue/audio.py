@@ -15,6 +15,9 @@ the same reader state names.
 """
 
 import asyncio
+import collections
+import json
+import math
 import os
 import re
 import shutil
@@ -24,8 +27,9 @@ import time
 from . import config, content_parser, audio_sink
 from .tts_pipeline import create_pipeline
 
-# This pattern is used to both clean text for TTS and detect sentence fragments.
-ABBREVIATION_PATTERN = r'\b(Mr|Mrs|Ms|Dr|Prof|Rev|Hon|Jr|Sr|Cpl|Sgt|Gen|Col|Capt|Lt|Pvt|vs|viz|Co|Inc|Ltd|Corp|St|Ave|Blvd)\.'
+# Single source of truth lives in content_parser.ABBREVIATIONS, so the
+# sentence splitter and this pattern can never drift apart.
+ABBREVIATION_PATTERN = content_parser.ABBREVIATION_PATTERN
 INITIAL_PATTERN = r'\b([A-Z])\.(?=\s[A-Z])'
 
 
@@ -272,19 +276,301 @@ async def stop_and_clear_audio(reader, *, preserve_resume: bool = False):
     _remove_session_dir(reader)
 
 
+# ── Duration measurement ───────────────────────────────────────────────────
+#
+# ``ffprobe``'s container ``format=duration`` is a header estimate, not a
+# measurement.  For a concatenated MP3 -- several encodes' frames written back
+# to back, which is exactly how the Google Cloud provider assembles chunked
+# synthesis -- the container reports the first header's frame count or an
+# average-bitrate guess.  That can be many seconds short of what a decoder
+# produces (observed: 13.292 s reported vs 20.066 s of decoded audio).  Pacing
+# and the word highlight are derived from this number, so the error is audible:
+# sentences start early and the highlight drifts ahead of the voice.
+#
+# The decoded sample count is the length every player agrees on.  For MP3 (and
+# whenever the fast probe yields no usable duration) the file's per-frame
+# sample counts are therefore summed and divided by the sample rate.  The scan
+# is bounded by file size and by the header's own length estimate, so an
+# unusually long MP3 degrades to the old behaviour instead of turning a
+# per-sentence measurement into a stall.  Results are memoised per file
+# identity (device, inode, size, mtime) because several call sites probe the
+# same file: a provider's ``generate_audio_with_timing`` probes the clip it
+# just wrote, and the producer probes it again a moment later.
+
+#: Upper bound for the header-only probe.
+_DURATION_PROBE_TIMEOUT_S = 10.0
+#: Upper bound for the sample-count scan (decodes the file).
+_DURATION_SCAN_TIMEOUT_S = 20.0
+#: Do not scan files above this size (~35 min of 128 kbps MP3).
+_DURATION_SCAN_MAX_BYTES = 32 * 1024 * 1024
+#: Do not scan files whose header claims more than this many seconds.
+_DURATION_SCAN_MAX_SECONDS = 1800.0
+#: Memoised measurements kept per process.
+_DURATION_CACHE_MAX_ENTRIES = 256
+
+#: Codecs whose container duration comes from a VBR header that can lie about
+#: the true (decoded) length.
+_FRAME_SCAN_CODECS = frozenset({"mp1", "mp2", "mp3"})
+
+#: (st_dev, st_ino, st_size, st_mtime_ns) -> measured seconds.  Insertion
+#: ordered so the oldest entry is evicted first.  Only successful, positive
+#: measurements are stored; a failed probe must be retried (the file may still
+#: be being written).
+_DURATION_CACHE: "collections.OrderedDict[tuple, float]" = collections.OrderedDict()
+
+
+#: Two lengths closer than this are treated as the same measurement.  Frame
+#: granularity and encoder padding differ by milliseconds, while the
+#: container-vs-decoded bug this module fixes differs by whole seconds.
+DURATION_AGREEMENT_TOLERANCE_S = 0.25
+
+
+def durations_agree(first, second, tolerance: float = DURATION_AGREEMENT_TOLERANCE_S) -> bool:
+    """Return ``True`` when two duration values describe the same audio.
+
+    Non-positive values never agree with anything: they mean "unmeasured",
+    not "zero seconds", so a caller must not treat them as equal.
+    """
+    first = _positive_float(first)
+    second = _positive_float(second)
+    if first <= 0 or second <= 0:
+        return False
+    return abs(first - second) <= tolerance
+
+
+def clear_audio_duration_cache() -> None:
+    """Forget every memoised duration (tests and diagnostics only)."""
+    _DURATION_CACHE.clear()
+
+
+def _duration_cache_key(file_path):
+    """Return a file-identity key for the duration cache, or ``None``."""
+    try:
+        st = os.stat(file_path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _cache_duration(key, duration: float) -> None:
+    _DURATION_CACHE[key] = duration
+    _DURATION_CACHE.move_to_end(key)
+    while len(_DURATION_CACHE) > _DURATION_CACHE_MAX_ENTRIES:
+        _DURATION_CACHE.popitem(last=False)
+
+
+def _positive_float(value) -> float:
+    """Coerce an ffprobe field to a finite, positive float (else 0.0)."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(number) or number <= 0:
+        return 0.0
+    return number
+
+
+async def _terminate_process(process) -> None:
+    """Kill a probe that overran its timeout and reap it; never raises."""
+    try:
+        if process.returncode is None:
+            process.kill()
+    except (ProcessLookupError, AttributeError):
+        return
+    try:
+        await asyncio.wait_for(process.wait(), timeout=2.0)
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        pass
+    except Exception:  # noqa: BLE001 - cleanup must never mask a failure
+        pass
+
+
+async def _probe_container(file_path):
+    """Fast, header-only probe: ``{'codec_name', 'sample_rate', 'duration'}``.
+
+    Returns an empty dict when ffprobe is unavailable or cannot read the file.
+    Never raises for a missing binary, a bad file or an overrun.
+    """
+    command = [
+        'ffprobe', '-v', 'error',
+        '-show_entries',
+        'stream=codec_type,codec_name,sample_rate,duration:format=duration',
+        '-of', 'json',
+        file_path,
+    ]
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *command,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+    except (FileNotFoundError, OSError):
+        return {}
+    try:
+        stdout, _ = await asyncio.wait_for(
+            process.communicate(), timeout=_DURATION_PROBE_TIMEOUT_S
+        )
+    except asyncio.TimeoutError:
+        logging.debug("ffprobe header probe timed out for %s", file_path)
+        await _terminate_process(process)
+        return {}
+    except asyncio.CancelledError:
+        await _terminate_process(process)
+        raise
+    if process.returncode != 0:
+        return {}
+    try:
+        payload = json.loads(stdout.decode('utf-8', 'replace'))
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+
+    stream = {}
+    for candidate in payload.get('streams') or []:
+        if isinstance(candidate, dict) and candidate.get('codec_type') == 'audio':
+            stream = candidate
+            break
+
+    return {
+        'codec_name': stream.get('codec_name'),
+        'sample_rate': int(_positive_float(stream.get('sample_rate'))),
+        'duration': _positive_float(stream.get('duration'))
+        or _positive_float((payload.get('format') or {}).get('duration')),
+    }
+
+
+async def _sum_frame_samples(file_path, timeout: float):
+    """Decode ``file_path`` and return ``(samples, frames)``, or ``None``.
+
+    Reads ffprobe's per-frame ``nb_samples`` line by line instead of buffering
+    the whole listing, so memory stays constant for long files.  ``None``
+    means "no usable measurement": ffprobe failed, timed out, or produced no
+    frames at all.  A non-zero exit status is also treated as unusable because
+    a partial decode would under-report the length.
+    """
+    command = [
+        'ffprobe', '-v', 'error',
+        '-select_streams', 'a:0',
+        '-show_entries', 'frame=nb_samples',
+        '-of', 'csv=p=0',
+        file_path,
+    ]
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *command,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+    except (FileNotFoundError, OSError):
+        return None
+
+    samples = 0
+    frames = 0
+
+    async def _consume() -> None:
+        nonlocal samples, frames
+        stream = process.stdout
+        if stream is None:  # pragma: no cover - PIPE is always set above
+            return
+        while True:
+            line = await stream.readline()
+            if not line:
+                break
+            token = line.decode('utf-8', 'replace').strip().split(',')[0]
+            if not token:
+                continue
+            try:
+                value = int(token)
+            except ValueError:
+                continue
+            if value > 0:
+                samples += value
+                frames += 1
+
+    try:
+        await asyncio.wait_for(_consume(), timeout=timeout)
+        try:
+            await asyncio.wait_for(process.wait(), timeout=5.0)
+        except asyncio.TimeoutError:
+            await _terminate_process(process)
+            return None
+    except asyncio.TimeoutError:
+        logging.debug("ffprobe frame scan timed out for %s", file_path)
+        await _terminate_process(process)
+        return None
+    except asyncio.CancelledError:
+        await _terminate_process(process)
+        raise
+
+    if process.returncode != 0 or frames == 0:
+        return None
+    return samples, frames
+
+
 async def get_audio_duration(file_path):
     """Return ``file_path``'s duration in seconds via ffprobe, or ``None``.
 
     Used for pacing/segment metadata (spec-v3 §7.4) — never as a gate: a
     ``None`` result must not drop a sentence.  ffprobe failures and
     unparseable output both return ``None`` instead of raising.
+
+    The returned length is the *decoded* length whenever it can be measured.
+    For MP3 the container duration is only a header estimate and a
+    concatenated file (see :data:`_FRAME_SCAN_CODECS`) can report a value
+    seconds short of what every player actually plays, so the frame sample
+    counts are summed and used instead.  The scan is bounded by
+    :data:`_DURATION_SCAN_MAX_BYTES` and :data:`_DURATION_SCAN_MAX_SECONDS`;
+    outside those bounds the header value is returned unchanged, which keeps
+    the worst case for a per-sentence clip in the low milliseconds.
+
+    Successful measurements are memoised under the file's identity, so the
+    repeated probes of one clip (provider timing call + producer) cost a
+    single ffprobe run.  All subprocess work is asynchronous and bounded by
+    timeouts; the event loop is never blocked.
     """
-    command = ['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', file_path]
-    process = await asyncio.create_subprocess_exec(*command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-    stdout, _ = await process.communicate()
-    if process.returncode != 0: return None
-    try: return float(stdout.decode().strip())
-    except (ValueError, TypeError): return None
+    cache_key = _duration_cache_key(file_path)
+    if cache_key is None:
+        return None
+
+    cached = _DURATION_CACHE.get(cache_key)
+    if cached is not None:
+        _DURATION_CACHE.move_to_end(cache_key)
+        return cached
+
+    info = await _probe_container(file_path)
+    header_duration = info.get('duration') or 0.0
+    codec_name = info.get('codec_name')
+    sample_rate = info.get('sample_rate') or 0
+
+    needs_scan = codec_name in _FRAME_SCAN_CODECS or not header_duration
+    size = cache_key[2]
+    if needs_scan and size > _DURATION_SCAN_MAX_BYTES:
+        needs_scan = False
+    if needs_scan and header_duration > _DURATION_SCAN_MAX_SECONDS:
+        needs_scan = False
+
+    duration = header_duration
+    if needs_scan and sample_rate > 0:
+        scanned = await _sum_frame_samples(file_path, _DURATION_SCAN_TIMEOUT_S)
+        if scanned is not None:
+            samples, _frames = scanned
+            measured = samples / float(sample_rate)
+            if _positive_float(measured) > 0:
+                if header_duration and abs(measured - header_duration) > 0.25:
+                    logging.debug(
+                        "ffprobe container duration %.3fs disagrees with the "
+                        "decoded sample count %.3fs for %s; using the decoded "
+                        "length",
+                        header_duration, measured, file_path,
+                    )
+                duration = measured
+
+    if duration <= 0:
+        return None
+
+    _cache_duration(cache_key, duration)
+    return duration
 
 
 # ── Start / restart ────────────────────────────────────────────────────────
@@ -609,6 +895,11 @@ async def _producer_loop_sink(reader, gen):
                 continue
 
             # --- Fragment merging (abbreviation-only "sentences") ---
+            # Defensive only: ``split_into_sentences`` protects abbreviation
+            # periods before splitting, so a bare "Mr." fragment cannot come
+            # out of it and this merge does not fire (reader._load_segment_words
+            # documents the same assumption). Kept so a future splitter change
+            # cannot silently start speaking "Mr." as its own sentence.
             merged = False
             is_abbrev_fragment = re.fullmatch(ABBREVIATION_PATTERN, text.strip())
             if is_abbrev_fragment and s + 1 < len(sentences):
@@ -616,13 +907,37 @@ async def _producer_loop_sink(reader, gen):
                 merged = True
 
             original_text = text
-            output_format = reader.tts_model.output_format
-            output_filename = os.path.join(reader._session_dir, f"seg_{seq}.{output_format}")
-            seq += 1
 
             try:
                 if gen != reader.audio_generation:
                     break
+
+                sanitized_text = content_parser.sanitize_text_for_tts(original_text)
+
+                # Nothing speakable (punctuation/emoji-only): skip the
+                # engine, cache and sequence counter entirely.  This is a
+                # normal condition, not an error.  The segment number is
+                # only reserved below, so skipped sentences never burn one.
+                if not content_parser.is_speakable_for_tts(sanitized_text):
+                    logging.debug(
+                        "Skipping unspeakable sentence at %s: '%s...'",
+                        producer_pos, original_text[:50],
+                    )
+                    next_pos = reader._advance_position(producer_pos, wrap=False)
+                    if merged and next_pos:
+                        next_pos = reader._advance_position(next_pos, wrap=False)
+                    if not next_pos:
+                        break
+                    producer_pos = next_pos
+                    resume_src = 0.0
+                    await asyncio.sleep(0)
+                    continue
+
+                output_format = reader.tts_model.output_format
+                output_filename = os.path.join(
+                    reader._session_dir, f"seg_{seq}.{output_format}"
+                )
+                seq += 1
 
                 for attempt in range(3):
                     try:
@@ -632,8 +947,6 @@ async def _producer_loop_sink(reader, gen):
                     except OSError:
                         if attempt < 2:
                             await asyncio.sleep(0.05)
-
-                sanitized_text = content_parser.sanitize_text_for_tts(original_text)
 
                 timing_info = None
                 if hasattr(reader.tts_model, 'generate_audio_with_timing'):
@@ -653,9 +966,15 @@ async def _producer_loop_sink(reader, gen):
 
                 duration = await get_audio_duration(output_filename)
 
-                if timing_info is None:
+                if not timing_info:
                     from .timing_calculator import process_tts_timing_data
-                    timing_info = process_tts_timing_data(original_text, [], duration)
+                    # The estimator must see exactly the text the engine was
+                    # handed, not the displayed sentence: ``sanitize_text_for_tts``
+                    # splits hyphen/dash-joined tokens before speaking, so
+                    # estimating from the original text would produce a
+                    # different word list (and a different word count) than the
+                    # audio that was actually generated.
+                    timing_info = process_tts_timing_data(sanitized_text, [], duration)
 
                 job = audio_sink.DecodeJob(
                     generation=gen,
@@ -736,6 +1055,9 @@ async def _producer_loop(reader):
                 continue
 
             # --- Start of fragment merging logic ---
+            # Defensive only; see the note in the persistent-sink producer
+            # above: split_into_sentences never yields a bare abbreviation
+            # fragment.
             merged = False
             is_abbrev_fragment = re.fullmatch(ABBREVIATION_PATTERN, text.strip())
 
@@ -746,11 +1068,29 @@ async def _producer_loop(reader):
 
             original_text = text
 
-            output_format = reader.tts_model.output_format
-            output_filename = f"{config.AUDIO_BUFFERS[buffer_index]}.{output_format}"
-
             try:
                 if not reader.running: break
+
+                sanitized_text = content_parser.sanitize_text_for_tts(original_text)
+
+                # Nothing speakable: skip engine/cache and advance.  The
+                # buffer slot is only consumed below, so skipped sentences
+                # never burn a segment number.
+                if not content_parser.is_speakable_for_tts(sanitized_text):
+                    logging.debug(
+                        "Skipping unspeakable sentence at %s: '%s...'",
+                        producer_pos, original_text[:50],
+                    )
+                    next_pos = reader._advance_position(producer_pos, wrap=False)
+                    if merged and next_pos:
+                        next_pos = reader._advance_position(next_pos, wrap=False)
+                    if not next_pos: break
+                    producer_pos = next_pos
+                    await asyncio.sleep(0)
+                    continue
+
+                output_format = reader.tts_model.output_format
+                output_filename = f"{config.AUDIO_BUFFERS[buffer_index]}.{output_format}"
 
                 for attempt in range(3):
                     try:
@@ -758,8 +1098,6 @@ async def _producer_loop(reader):
                         break
                     except OSError:
                         if attempt < 2: await asyncio.sleep(0.05)
-
-                sanitized_text = content_parser.sanitize_text_for_tts(original_text)
 
                 timing_info = None
 
@@ -776,9 +1114,15 @@ async def _producer_loop(reader):
 
                 if not reader.running: break
 
-                if timing_info is None:
+                if not timing_info:
                     from .timing_calculator import process_tts_timing_data
-                    timing_info = process_tts_timing_data(original_text, [], duration)
+                    # The estimator must see exactly the text the engine was
+                    # handed, not the displayed sentence: ``sanitize_text_for_tts``
+                    # splits hyphen/dash-joined tokens before speaking, so
+                    # estimating from the original text would produce a
+                    # different word list (and a different word count) than the
+                    # audio that was actually generated.
+                    timing_info = process_tts_timing_data(sanitized_text, [], duration)
 
                 await asyncio.wait_for(reader.audio_queue.put((output_filename, *producer_pos, duration, timing_info)), timeout=1.0)
 

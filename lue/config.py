@@ -5,6 +5,59 @@ import math
 import os
 from platformdirs import user_data_dir, user_cache_dir
 
+
+def _env_int(name, default):
+    """Read an integer environment override, falling back on any bad value.
+
+    ``int()`` raises on a typo, and config is imported during startup, so an
+    unguarded parse would turn a bad environment variable into a fatal error
+    before the reader can even print a warning.
+    """
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        logging.getLogger(__name__).warning(
+            "Invalid %s=%r; falling back to %s.", name, raw, default
+        )
+        return default
+
+
+def _env_float(name, default):
+    """Read a finite float environment override, falling back on a bad value.
+
+    ``float()`` accepts ``nan``/``inf``; those pass a simple ``> 0`` check but
+    poison comparisons and clamps, so they are treated as invalid too.
+    """
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        value = float("nan")
+    if not math.isfinite(value):
+        logging.getLogger(__name__).warning(
+            "Invalid %s=%r; falling back to %s.", name, raw, default
+        )
+        return default
+    return value
+
+
+def _env_bool(name, default=False):
+    """Read a boolean environment override.
+
+    Only the usual truthy spellings turn a flag on; everything else keeps the
+    default, so an unset or misspelled variable never flips a flag away from
+    its documented default.
+    """
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
 # Default TTS model
 DEFAULT_TTS_MODEL = "edge"
 
@@ -212,6 +265,16 @@ USE_PERSISTENT_SINK = os.environ.get("LUE_PERSISTENT_SINK", "1").strip().lower()
 )
 
 # ── Optional conservative silence trimming (P1-4 / §7.3) ───────────────────
+# Trailing-only and suffix-preserving: leading silence and internal pauses are
+# part of the source/output time map (word highlighting and resume offsets), so
+# they must never be removed.  See lue/audio_sink.py for the invariant guard.
+#
+# User-visible trade-off: the suffix-only trim runs ``areverse``, and areverse
+# cannot emit anything until it has read the whole input.  Each sentence clip
+# is therefore fully buffered by ffmpeg before its first sample reaches the
+# sink.  Enabling this adds first-audio latency and can introduce gaps between
+# sentences (decode/trim is no longer streamed); leave it off when gapless,
+# lowest-latency playback matters more than removing a long silent tail.
 TRIM_SILENCE = False
 
 # Pre-buffering settings (controls when playback starts)
@@ -358,6 +421,20 @@ UI_MODE = 2  # 0=minimal (text only), 1=medium (top bar only), 2=full (default),
 # Highlighting settings
 SENTENCE_HIGHLIGHTING_ENABLED = True  # Enable sentence-level highlighting
 WORD_HIGHLIGHT_MODE = 1  # 0=off, 1=normal highlighting, 2=standout highlighting
+
+# Word highlighting for providers without native word timings.  Their word
+# list is spread evenly over the measured clip (see
+# ``timing_calculator.estimate_word_timings_from_duration``), so the highlight
+# approximates the speech rather than following it exactly.  Enabled by
+# default: word highlighting is what the reader is expected to show, and a
+# provider (or a single clip) without boundaries should degrade to an
+# approximate highlight rather than silently dropping to sentence level.
+# Native engine boundaries are never replaced by the estimate.  Set
+# ``LUE_ESTIMATED_WORD_HIGHLIGHT=0`` to opt out and use sentence-level
+# highlighting instead.
+ALLOW_ESTIMATED_WORD_HIGHLIGHT = _env_bool(
+    "LUE_ESTIMATED_WORD_HIGHLIGHT", True
+)
 
 # Keyboard settings
 # Can be set to "default", "vim", or a path to a custom keyboard shortcuts JSON file

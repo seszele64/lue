@@ -63,6 +63,18 @@ The base class `generate_audio_with_timing()` method automatically:
 - Returns a structured dictionary with processed timing information
 - Handles fallback estimation if no raw timing data is available
 
+The fallback estimate is not exact, so the reader labels it approximate, but
+it is shown as word highlighting by default: a provider without boundaries
+should not silently lose word highlighting. Real engine boundaries are always
+used as-is and are never replaced by the estimate. Declare
+`supports_word_timing = False` on your model when it cannot return real
+boundaries; if that depends on the selected voice (as with Google Cloud's
+Chirp vs. WaveNet families), expose it as a property. The reader re-evaluates
+that policy at startup and after every voice change, and a sentence whose
+payload has no boundaries is treated as estimated even when the provider is
+otherwise timing-capable. Set `LUE_ESTIMATED_WORD_HIGHLIGHT=0` to make
+estimating providers fall back to sentence-level highlighting instead.
+
 Example implementation pattern:
 
 ```python
@@ -91,6 +103,14 @@ async def get_raw_timing_data(self, text: str, output_path: str):
 ```
 
 **Note:** You don't need to implement `generate_audio_with_timing()` unless you have special requirements. The base class implementation automatically uses your `get_raw_timing_data()` method and processes the results through the centralized timing calculator.
+
+If you *do* override `generate_audio_with_timing()` (for example to take audio and
+timings from a single billed response, as Google Cloud and Helperbird do), it
+must still return the **processed dict** from `process_tts_timing_data(text,
+raw_timings, duration)`, not the raw tuple list. The reader and the TTS cache
+read `word_timings`, `total_duration` and the provenance fields, and a raw list
+breaks both (and writes an unusable cache sidecar). Keep `get_raw_timing_data()`
+returning raw tuples; process only in the `generate_audio_with_timing()` wrapper.
 
 ### Code Template
 

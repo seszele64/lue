@@ -16,9 +16,14 @@ import logging
 import os
 import shutil
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from . import config
+from .timing_calculator import (
+    timing_usable_word_mapping,
+    timing_usable_word_timings,
+    timing_word_timings_source,
+)
 
 log = logging.getLogger(__name__)
 
@@ -67,15 +72,109 @@ def build_atempo_chain(speed: float) -> str:
     return ",".join(parts) + ","
 
 
-_TRIM_FILTER = (
-    "silenceremove=start_periods=1:start_duration=0.30:start_threshold=-45dB:"
-    "stop_periods=-1:stop_duration=0.30:stop_threshold=-45dB,"
-)
+# ── Optional silence trim: TRAILING ONLY ───────────────────────────────────
+#
+# The sink maps the audible output clock back to source seconds with an
+# *affine* map (``local_src = src_offset + local_out * speed``, spec-v3 §4.3).
+# That map is only valid when the decoder's output is a time-scaled copy of the
+# source: every sample deleted *before* the end of the sentence shifts all
+# later words earlier by the deleted amount, while the map keeps reporting
+# their original source timestamps.  Both the word highlight and the pause /
+# resume snapshot read that map, so a leading or internal deletion would
+# silently point at the wrong word or resume offset.
+#
+# The previous chain (``start_periods=1 ... stop_periods=-1``) removed the
+# leading silence *and* internal pauses, and ``start_duration=0.30`` delayed
+# the stop condition long enough to eat a short final word.  Do not bring that
+# back: a plain forward ``stop_periods=1`` stage is not a substitute either --
+# measured on the same fixture it stops at the first internal pause and
+# discards everything after it.
+#
+# The chain below reverses the stream, trims one leading silence period on the
+# reversed stream (i.e. only the sentence suffix), then reverses back.  Every
+# audible frame therefore keeps its original output timestamp; only
+# ``out_duration`` shrinks, which is safe because the map is derived from the
+# bytes actually written.  It runs in the source domain, *before* ``atempo``,
+# so a short terminal word is detected at its original length regardless of
+# playback speed.  ``start_silence`` keeps enough of the tail for atempo's
+# look-ahead and for a pause at the very end to remain a valid seek target.
+#
+# User-visible trade-off: ``areverse`` cannot emit anything until it has read
+# the whole input, so the sentence clip is fully buffered before its first
+# sample is written.  Trimming therefore adds first-audio latency and can let
+# the sink underrun between sentences (it is not streaming).  This is the
+# reason the flag is opt-in and why the CLI help, README and config spell the
+# trade-off out.
+#
+# `start_duration=0` is deliberate: any positive value requires that much
+# *non-silence* before trimming stops, which eats the final word.  The 5 ms RMS
+# window is deliberate too: it still sees a compressed short word at high
+# speed, while the -60 dB threshold is below audible speech and below the
+# noise floor of the common TTS encoders.  Any trim is inherently threshold
+# based; near-inaudible audio (below -60 dB RMS) is treated as silence.
+TRIM_SILENCE_THRESHOLD_DB = -60
+TRIM_SILENCE_KEEP_TAIL_S = 0.20
+TRIM_SILENCE_WINDOW_S = 0.005
 
 
-def build_decode_filter(speed: float, trim_silence: bool = False) -> str:
+def _build_trim_filter() -> str:
+    """Build the trailing-only trim chain and assert it stays affine-safe."""
+    chain = (
+        "areverse,"
+        "silenceremove=start_periods=1:"
+        "start_duration=0:"
+        f"start_threshold={TRIM_SILENCE_THRESHOLD_DB}dB:"
+        f"start_silence={TRIM_SILENCE_KEEP_TAIL_S}:"
+        "detection=rms:"
+        f"window={TRIM_SILENCE_WINDOW_S},"
+        "areverse,"
+    )
+    if not trim_filter_deletes_only_suffix(chain):  # pragma: no cover - invariant
+        raise RuntimeError(
+            "silence trim must delete only the sentence suffix: a leading or "
+            "internal deletion breaks the source/output time map"
+        )
+    return chain
+
+
+def trim_filter_deletes_only_suffix(chain: str) -> bool:
+    """True when ``chain`` can only remove samples after the last audible one.
+
+    Guards the invariant documented above: no ``stop_periods`` (forward
+    trailing trim, which ffmpeg applies from the first silence run), the
+    ``silenceremove`` stage must be bracketed by exactly two ``areverse``
+    stages, and the start trim must stop at the first non-silent sample.
+    Exposed for the regression tests so a future edit to the filter string
+    fails loudly.
+    """
+    stages = [stage for stage in chain.split(",") if stage]
+    if any(stage.startswith("stop_") for stage in stages):
+        return False
+    if sum(1 for stage in stages if stage == "areverse") != 2:
+        return False
+    try:
+        first = stages.index("areverse")
+        trim = next(
+            i for i, stage in enumerate(stages) if stage.startswith("silenceremove")
+        )
+        last = len(stages) - 1 - stages[::-1].index("areverse")
+    except (ValueError, StopIteration):
+        return False
+    if not (first < trim < last):
+        return False
+    trim_stage = stages[trim]
+    return (
+        trim_stage.startswith("silenceremove=start_periods=1:")
+        and ":start_duration=0:" in trim_stage
+    )
+
+
+_TRIM_FILTER = _build_trim_filter()
+
+
+def build_decode_filter(speed: float, trim: bool = False) -> str:
     chain = build_atempo_chain(speed)
-    prefix = _TRIM_FILTER if trim_silence else ""
+    prefix = _TRIM_FILTER if trim else ""
     return (
         prefix
         + chain
@@ -84,7 +183,7 @@ def build_decode_filter(speed: float, trim_silence: bool = False) -> str:
 
 
 def build_decode_command(
-    src_file: str, speed: float, src_offset: float = 0.0, trim_silence: bool = False
+    src_file: str, speed: float, src_offset: float = 0.0, trim: bool = False
 ) -> list[str]:
     """Exact decode command (spec-v3 §7.2)."""
     cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error"]
@@ -96,7 +195,7 @@ def build_decode_command(
         "-map",
         "0:a:0",
         "-filter:a",
-        build_decode_filter(speed, trim_silence),
+        build_decode_filter(speed, trim),
         "-ar",
         "48000",
         "-ch_layout",
@@ -213,6 +312,12 @@ class Segment:
     is_silence: bool = False
     written_bytes: int = 0
     is_failed: bool = False
+    # Provenance of ``word_timings`` (see timing_calculator.timings_source):
+    # "engine", "estimated", or ``None`` when unknown.  Copied from the timing
+    # payload when the segment opens so the highlight can tell a synthetic
+    # schedule from provider boundaries without consulting the payload again
+    # (which may be a cache sidecar and must not be mutated).
+    timings_source: str | None = None
 
 
 @dataclass
@@ -266,16 +371,55 @@ class SegmentTable:
     def total_duration(self) -> float:
         return self._end
 
+    def is_open(self, seg: Segment) -> bool:
+        """True while *seg* is the row the writer is still appending to."""
+        return seg is self._open
+
     def find(self, P: float) -> Segment | None:
+        """Return the timeline row covering *P*, or ``None``.
+
+        Zero-length rows are never returned.  A sentence whose audio was
+        trimmed to nothing (``out_duration == 0``) covers no audio at all, so
+        returning it would point the highlight and the pause snapshot at a
+        sentence that was never heard.  Worse, its ``src_offset`` lies inside
+        the removed tail: resuming there decodes to zero bytes again and the
+        listener can stay stuck on the same silent row.  A decode that produced
+        nothing for another reason also leaves a zero-length row.  Either way
+        those rows stay in the table so the timeline stays monotonic, but this
+        lookup skips them.
+
+        Rows marked ``is_failed`` are skipped for the same reason: a failed
+        sentence may have written a partial clip before the second decode
+        failed too.  That partial audio must not become the active highlight
+        sentence (its text was not read to the end) or the pause snapshot
+        target (resuming there retries the failure).  The error-silence row
+        that follows it keeps the timeline continuous.
+
+        Silence padding rows (``is_silence=True``) are *not* skipped here:
+        they have a positive ``out_duration`` and cover an underrun, so callers
+        that must not offer one as a highlight or resume target check
+        ``is_silence`` themselves (see ``Lue._snapshot_resume_position`` and
+        ``Lue._update_highlight_from_sink``).
+
+        When *P* is at or past the last audible non-failed row, that row is
+        returned (it holds the final word); when *P* precedes the first one,
+        the first one is returned, matching the old behaviour.  Only a table
+        with no usable rows (or no rows at all) yields ``None``.
+        """
         if not self.segments:
             return None
-        found = self.segments[0]
+        found: Segment | None = None
         for seg in self.segments:
-            if seg.out_start <= P + 1e-9:
-                found = seg
-            else:
+            if seg.out_start > P + 1e-9:
                 break
-        return found
+            if seg.out_duration > 0.0 and not seg.is_failed:
+                found = seg
+        if found is not None:
+            return found
+        for seg in self.segments:
+            if seg.out_duration > 0.0 and not seg.is_failed:
+                return seg
+        return None
 
     def clear(self) -> None:
         self.segments.clear()
@@ -433,9 +577,31 @@ async def _safe_remove(path: str) -> None:
             await asyncio.sleep(0.02)
 
 
+def _trimmed_to_empty(produced: int, rc: int | str) -> bool:
+    """True for a *successful* decode whose audible samples were all trimmed.
+
+    A resume snapshot can land in the trailing silence that
+    :data:`_TRIM_FILTER` removes (the user paused during the kept tail).  The
+    decoder then exits cleanly with zero bytes.  That is not a decode failure:
+    retrying and inserting an error-silence segment would log a hidden error
+    and delay the next sentence.  The zero-length segment is left in the table
+    so the timeline stays monotonic; :meth:`SegmentTable.find` skips it, so it
+    never becomes active and the writer moves straight on.
+    """
+    return bool(config.TRIM_SILENCE and rc == 0 and produced == 0)
+
+
 async def _decode_and_write(reader, gen: int, job: DecodeJob) -> None:
     table: SegmentTable = reader.segment_table
     timing = job.timing_info or {}
+    # Read-once provenance: the payload is not copied or mutated, so a cache
+    # sidecar keeps whatever it was written with.  The word lists *are* copied
+    # through the sanitisers because a sidecar may predate the current format
+    # and one malformed entry would otherwise raise in the 20 Hz highlight
+    # loop (where the exception is swallowed and the highlight freezes).
+    timings_source = timing_word_timings_source(timing)
+    word_timings = timing_usable_word_timings(timing) or None
+    word_mapping = timing_usable_word_mapping(timing)
     seg = Segment(
         generation=gen,
         pos=job.pos,
@@ -443,40 +609,53 @@ async def _decode_and_write(reader, gen: int, job: DecodeJob) -> None:
         src_duration=float(job.duration or 0.0),
         src_offset=float(job.src_offset or 0.0),
         speed=float(job.requested_speed or 1.0),
-        word_timings=timing.get("word_timings"),
-        word_mapping=timing.get("word_mapping"),
+        word_timings=word_timings,
+        word_mapping=word_mapping,
+        timings_source=timings_source,
     )
     table.open_segment(seg)
     try:
         produced, rc = await _run_decode_once(reader, gen, job, seg)
-        if rc != 0 or produced == 0:
-            # retry once (spec §7.5)
-            if gen == reader.audio_generation:
-                log.error("Decode failed (rc=%s, bytes=%s) for %s; retrying", rc, produced, job.file_path)
-                table.close_segment()
-                seg = Segment(
-                    generation=gen,
-                    pos=job.pos,
-                    out_start=table.total_duration(),
-                    src_duration=float(job.duration or 0.0),
-                    src_offset=float(job.src_offset or 0.0),
-                    speed=float(job.requested_speed or 1.0),
-                    word_timings=timing.get("word_timings"),
-                    word_mapping=timing.get("word_mapping"),
-                    is_failed=True,
+        if _trimmed_to_empty(produced, rc):
+            log.debug(
+                "Trailing-silence trim removed all audio for %s; skipping it",
+                job.file_path,
+            )
+        else:
+            if rc != 0 or produced == 0:
+                # retry once (spec §7.5)
+                if gen == reader.audio_generation:
+                    log.error("Decode failed (rc=%s, bytes=%s) for %s; retrying", rc, produced, job.file_path)
+                    table.close_segment()
+                    seg = Segment(
+                        generation=gen,
+                        pos=job.pos,
+                        out_start=table.total_duration(),
+                        src_duration=float(job.duration or 0.0),
+                        src_offset=float(job.src_offset or 0.0),
+                        speed=float(job.requested_speed or 1.0),
+                        word_timings=word_timings,
+                        word_mapping=word_mapping,
+                        is_failed=True,
+                        timings_source=timings_source,
+                    )
+                    table.open_segment(seg)
+                    produced, rc = await _run_decode_once(reader, gen, job, seg)
+            if _trimmed_to_empty(produced, rc):
+                log.debug(
+                    "Trailing-silence trim removed all audio for %s; skipping it",
+                    job.file_path,
                 )
-                table.open_segment(seg)
-                produced, rc = await _run_decode_once(reader, gen, job, seg)
-        if rc != 0 or produced == 0:
-            if gen == reader.audio_generation:
-                log.error("Decode failed twice for %s; inserting %d ms silence",
-                          job.file_path, config.DECODE_FAIL_SILENCE_MS)
-                table.close_segment()
-                silence_ok, _ = await _write_silence(
-                    reader, gen, table, reader.sink_clock, reader.sink.stdin,
-                    _bytes_for_ms(config.DECODE_FAIL_SILENCE_MS), None,
-                )
-                table.close_segment()
+            elif rc != 0 or produced == 0:
+                if gen == reader.audio_generation:
+                    log.error("Decode failed twice for %s; inserting %d ms silence",
+                              job.file_path, config.DECODE_FAIL_SILENCE_MS)
+                    table.close_segment()
+                    silence_ok, _ = await _write_silence(
+                        reader, gen, table, reader.sink_clock, reader.sink.stdin,
+                        _bytes_for_ms(config.DECODE_FAIL_SILENCE_MS), None,
+                    )
+                    table.close_segment()
     finally:
         if table._open is seg:
             table.close_segment()

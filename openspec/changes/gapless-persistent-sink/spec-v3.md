@@ -130,7 +130,8 @@ Added modules:
   timing_info, requested_speed)`.
 - **Segment**: table row (see §4.3). `generation`, `out_start`, `out_duration`
   (grows while writing), `src_duration`, `src_offset`, `speed`, `word_timings`,
-  `word_mapping`, `is_silence`, `pos`.
+  `word_mapping`, `is_silence`, `is_failed`, `pos`, `timings_source`
+  (`"engine"` / `"estimated"` / `None`; copied from the timing payload, §7.3).
 - **SegmentTable**: `open_segment(seg)`, `extend(bytes)`, `close_segment()`,
   `find(P) -> Segment`, `clear()`, `discard_generation(gen)`.
 - **SinkClock**: `position(now) -> float`, `anchor(t_first_write)`, `reset()`,
@@ -256,6 +257,20 @@ word_idx  = find_word(seg.word_timings, local_src) # same algorithm as today
 - Answer to "what does duration mean post-atempo":
   `out_duration = src_duration / speed` and `speech_duration`/`word_timings`
   remain **source-domain**; conversion happens only in `local_src`.
+- **Estimated schedules after a trailing trim (§7.3):** the fallback estimator
+  spreads its schedule over the whole *untrimmed* clip, so a trimmed decode
+  must query it at a proportionally later source time:
+  `schedule_src = local_src * schedule_end / produced_end` with
+  `produced_end = src_offset + out_duration * speed` and `schedule_end` the
+  schedule's last usable `end` (`timing_calculator.timing_schedule_end`).
+  This is `timing_calculator.estimated_schedule_scale()`; it applies only to
+  `timings_source == "estimated"`, only with trim enabled, only to a *closed*
+  segment (`out_duration` of an open segment is the writer's head), and only
+  when the factor is `> 1`.  Engine boundaries and unknown provenance are used
+  unchanged.  `schedule_end` (not `src_duration`) is the anchor so a stale
+  cached sidecar whose schedule claims more audio than the file has still
+  reaches its own final word at the audible end instead of stranding it past
+  the produced clip.
 - Answer to "when does `_new_sentence_started` fire relative to audible onset":
   it is **retired as an anchor**. The visible sentence advances at
   `P(t) >= seg.out_start` (audible onset), computed by `_word_update_loop`
@@ -269,9 +284,27 @@ Given `seg.word_timings` (source-domain, already continuity-adjusted by
 3. Map TTS word `i` through `word_mapping`; if several originals map to `i`,
    subdivide `[start_i,end_i)` equally (existing behavior, `reader.py:1189-1202`).
 4. If no `word_timings` → equal split `time_per_word = src_duration/num_words`
-   (existing fallback, `reader.py:1220-1223`).
+   (existing fallback, `reader.py:1220-1223`).  This branch is **not** rescaled:
+   without a schedule there is nothing to map onto the trimmed span, and the
+   closed-segment final hold still shows the last word.
 5. If the current segment is a silence segment → clear highlight (`ui_word_idx`
    left at last value; do not advance position into a silence segment's words).
+6. **Estimated schedule after a trailing trim (§7.3):** when
+   `seg.timings_source == "estimated"`, trim is enabled and the segment is
+   closed, `local_src` is replaced by
+   `local_src * schedule_end / produced_end` before the lookup
+   (`timing_calculator.estimated_schedule_scale`, §4.3).  Engine boundaries and
+   unknown provenance are never rescaled; a resumed segment needs no special
+   case because `src_offset` is already part of `local_src`.
+7. **Monotonic display:** the reader walks at most one word per 20 Hz tick
+   toward the mapped index (`reader._MAX_WORD_STEPS_PER_UPDATE`) and never
+   steps backwards.  The correction only becomes computable when the writer
+   closes the segment, so its first application can jump the mapped index
+   forward; the per-tick cap spreads that catch-up over successive ticks
+   without skipping words.  The number of words advanced is monotonic, so the
+   highlight never regresses.  Once a closed segment's produced output is
+   exhausted (`local_out >= out_duration`) the final displayed word is held, a
+   hard requirement (§7.3).
 
 ### 4.5 Calibration of `SINK_LEAD` — and the `SINK_PRIME_MS` disambiguation (G2)
 
@@ -553,9 +586,50 @@ ffmpeg -nostdin -hide_banner -loglevel error \
 - Resume mid-sentence adds `-ss <src_offset>` **before** `-i` (input seek; §9.3).
 
 ### 7.3 Trim policy
-- **No `silenceremove` by default.** `silenceremove` is opt-in only
-  (`--trim-silence`, default off) because of clipping/over-trim risk; thresholds when
-  enabled: `silenceremove=start_periods=1:start_duration=0.30:start_threshold=-45dB:stop_periods=-1:stop_duration=0.30:stop_threshold=-45dB`.
+- **No `silenceremove` by default.** It is opt-in only (`--trim-silence`, default
+  off) because of clipping/over-trim risk.
+- When enabled the trim is **suffix-only**: the chain is
+  `areverse,silenceremove=start_periods=1:start_duration=0:start_threshold=-60dB:start_silence=0.20:detection=rms:window=0.005,areverse`
+  and runs in the source domain **before** `atempo`. It deliberately contains no
+  `stop_periods` stage, so leading silence and internal pauses are preserved. Any
+  earlier deletion would invalidate the affine output → source time map used by
+  word highlighting and pause/resume (§4.3, §9.3). `start_duration=0` avoids
+  eating a short terminal word; 200 ms of trailing silence is kept for
+  `atempo` look-ahead and for an end-of-sentence seek target.
+  `trim_filter_deletes_only_suffix()` asserts this invariant at import time and
+  is exercised by the regression tests.
+- **Latency trade-off (user-visible):** suffix-only trimming needs
+  `areverse`, which cannot emit a frame until it has consumed the whole input.
+  Each sentence clip is therefore fully decoded and buffered before its first
+  sample is written to the sink. With `--trim-silence` playback is **not
+  streamed**: first audio starts later and sentence boundaries can underrun
+  (short silence pads), especially on slow hardware or with long clips.
+  Documented in `lue/audio_sink.py`, `lue/config.py`, the CLI help and the
+  README; the flag stays off by default.
+- **Zero-byte result after trimming:** a resume snapshot can land in the
+  trailing silence that the filter removes. The decoder then exits cleanly
+  (`rc == 0`) with zero bytes; this is treated as a fully-trimmed sentence, not
+  a decode failure. The zero-length segment is left in the table so the
+  timeline stays monotonic; there is no retry and no error-silence padding
+  (§7.5). `SegmentTable.find()` skips zero-length rows, so such a segment can
+  never become the active highlight row or the pause snapshot target, and a
+  pause at the produced end of a closed segment advances to the next sentence
+  instead of seeking back into the removed tail.
+- **Estimated timings and the trimmed tail (corrected):** the fallback
+  word-timing estimator spreads its schedule over the full *untrimmed* file
+  duration. After a trailing trim the audible audio ends earlier, so without a
+  correction an estimated schedule lags mid-sentence and its last words are
+  unreachable. Segments now record `timings_source`, and the reader rescales
+  only a schedule known to be synthetic (`"estimated"`), only when trim ran,
+  only for a closed segment and only when the produced clip ends before the
+  schedule does (§4.3, §4.4). The anchor is the schedule's own end, so the
+  final word arrives at the audible end even when a stale cached sidecar's
+  schedule claims more audio than the measured file. Engine word timings and
+  payloads of unknown provenance are never rescaled; they already point at the
+  audible words. The usual per-tick smoothing guarantees no word is skipped
+  when the correction first applies at the open → closed transition, and the
+  closed-segment end hold still guarantees the final word (spec §7.3, tests in
+  `tests/test_audio_sink_trim.py`).
 - MP3 encoder delay/padding adds ≈ 20–100 ms of near-silence; accepted, not trimmed.
 - Leading silence in TTS output is accepted; concatenation keeps it gapless.
 
@@ -574,7 +648,9 @@ ffmpeg -nostdin -hide_banner -loglevel error \
 
 ### 7.5 Decode-failure fallback
 1. ffmpeg non-zero exit, or zero bytes produced, or `BrokenPipe` while decoding:
-   retry once with the same command.
+   retry once with the same command. **Exception:** with `TRIM_SILENCE` enabled,
+   a clean exit (`rc == 0`) that produces zero bytes is a successfully trimmed
+   suffix (§7.3), not a failure: skip the retry and the error silence.
 2. Second failure → log `ERROR`, emit `DECODE_FAIL_SILENCE_MS = 500` ms of silence as
    a silence segment (keeps the timeline continuous and the sink alive), record the
    sentence as failed, and let the producer advance position normally.

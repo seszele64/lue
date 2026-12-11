@@ -1,10 +1,12 @@
 import os
 import sys
 import asyncio
+import contextlib
 import re
 import signal
 import logging
 import subprocess
+import time
 from rich.console import Console
 from rich.text import Text
 import platformdirs
@@ -12,10 +14,26 @@ import platformdirs
 from . import config, content_parser, progress_manager, audio, ui, input_handler, audio_sink
 from .tts.base import TTSBase
 from .timing_calculator import (
+    TIMINGS_SOURCE_ESTIMATED,
+    estimated_schedule_scale,
     mapping_for_displayed_words,
     owner_word_index,
     select_highlight_word,
+    spoken_word_at,
+    timing_schedule_end,
 )
+
+#: Maximum word-index advance per highlight tick (20 Hz) inside one segment.
+#:
+#: An estimated schedule is only rescaled once its segment closes, because an
+#: open segment's ``out_duration`` is the writer's head rather than the produced
+#: end.  Applying that correction in a single step would jump the displayed
+#: index forward and skip every word between the lagging identity schedule and
+#: the corrected one.  The reader therefore walks at most one word per tick
+#: toward the corrected index (and never walks backwards).  At 20 Hz this is
+#: still fast enough to absorb the largest realistic trim gap before the
+#: segment's audible end while showing every word at least once.
+_MAX_WORD_STEPS_PER_UPDATE = 1
 
 class Lue:
     def __init__(self, file_path, tts_model: TTSBase | None, overlap: float | None = None):
@@ -68,6 +86,7 @@ class Lue:
         # Cached segment for the current highlight generation, and the sticky
         # fail-open switch set by ``audio._fail_open_to_legacy``.
         self._sink_seg = None
+        self._sink_display_mapping = None
         self.sink_disabled = False
 
         # TTS pipeline state
@@ -323,6 +342,187 @@ class Lue:
         self._initial_load_complete = True
         self.subtitle_hitboxes = []
 
+    def _provider_supports_word_timing(self) -> bool:
+        """Whether the live provider can return native word boundaries.
+
+        Read on every call because ``supports_word_timing`` is dynamic for
+        some providers: Google Cloud flips it with the selected voice family
+        (Standard/WaveNet/Neural2/News can return SSML marks; Chirp, Studio and
+        unknown families cannot).  Providers that do not expose the attribute
+        at all are treated as capable so the reader never withholds a
+        highlight it has no information about.
+        """
+        model = self.tts_model
+        if model is None or not hasattr(model, "supports_word_timing"):
+            return True
+        return bool(model.supports_word_timing)
+
+    def _word_highlight_is_gated(self) -> bool:
+        """Whether the user's estimated-highlight opt-out forces word off.
+
+        Estimated highlighting is enabled by default, so this is False for the
+        common case (including Google Cloud's default Chirp 3 HD voice, which
+        has no native SSML marks).  It only reports True when the user
+        explicitly set ``LUE_ESTIMATED_WORD_HIGHLIGHT=0`` *and* the live
+        provider cannot return native boundaries.
+
+        This is the provider-level half of the gate.  The per-sentence half
+        (a timing-capable provider that fell back to an estimate, as
+        Helperbird's DragonHD base voices do) lives in
+        :meth:`effective_word_highlight_mode`.
+        """
+        return (
+            not config.ALLOW_ESTIMATED_WORD_HIGHLIGHT
+            and not self._provider_supports_word_timing()
+        )
+
+    def _restore_saved_word_highlight_mode(self) -> None:
+        """Return the mode preserved before a timing-less provider forced it off."""
+        saved = getattr(self, "_saved_word_highlight_mode", None)
+        if saved is not None:
+            config.WORD_HIGHLIGHT_MODE = saved
+            self._saved_word_highlight_mode = None
+
+    def _apply_word_highlight_gate(self, *, announce: bool = True) -> bool:
+        """Reconcile ``WORD_HIGHLIGHT_MODE`` with the live provider.
+
+        Called at start-up and after every voice change, because one provider
+        can expose both timing-capable and timing-less voices (Google Cloud
+        Chirp vs. WaveNet, Helperbird's DragonHD Omni vs. base).  Keeping the
+        decision here rather than inline in ``initialize_tts`` is what makes a
+        dynamic voice change refresh the gate instead of leaving a stale mode.
+
+        Estimated highlighting is the default, so the user's mode is kept for
+        a timing-less provider and a warning says the highlight is approximate.
+        Only when the user opted out with ``LUE_ESTIMATED_WORD_HIGHLIGHT=0`` is
+        the mode saved and the live value forced to 0 (sentence-level).
+        Returns True when the opt-out gate forced word highlighting off.
+        """
+        if self.tts_model is None or not hasattr(
+            self.tts_model, "supports_word_timing"
+        ):
+            # Unknown capability: keep the legacy behaviour and touch nothing.
+            return False
+
+        if self.tts_model.supports_word_timing:
+            self._restore_saved_word_highlight_mode()
+            return False
+
+        if config.ALLOW_ESTIMATED_WORD_HIGHLIGHT:
+            self._restore_saved_word_highlight_mode()
+            if announce and config.WORD_HIGHLIGHT_MODE > 0:
+                self.console.print(
+                    "[yellow]This provider has no native word timings; word "
+                    "highlighting follows an estimate and may drift. Set "
+                    "LUE_ESTIMATED_WORD_HIGHLIGHT=0 for sentence-level "
+                    "highlighting.[/yellow]"
+                )
+                logging.info(
+                    "Estimated word highlighting active for %s: the provider "
+                    "has no native word timings. Set "
+                    "LUE_ESTIMATED_WORD_HIGHLIGHT=0 to opt out.",
+                    getattr(self.tts_model, "name", "provider"),
+                )
+            return False
+
+        if getattr(self, "_saved_word_highlight_mode", None) is None:
+            self._saved_word_highlight_mode = config.WORD_HIGHLIGHT_MODE
+        # Only the transition into the gated state is worth a message: a later
+        # timing-less voice changes nothing the user has not already been told.
+        changed = config.WORD_HIGHLIGHT_MODE != 0
+        config.WORD_HIGHLIGHT_MODE = 0
+        if announce and changed:
+            self.console.print(
+                "[yellow]Word-level timing not supported by this provider. "
+                "Using sentence-level highlighting.[/yellow]"
+            )
+        return True
+
+    def _current_segment_uses_estimated_timings(self) -> bool:
+        """Whether the sentence on screen only has a synthetic schedule.
+
+        A provider that advertises native timings can still answer a single
+        chunk with none (Helperbird's DragonHD base voices return an empty
+        word list; Google discards unusable marks).  Those chunks receive the
+        same estimator schedule as a timing-less provider, so the reader can
+        label them approximate and still show word highlighting by default.
+        """
+        seg = getattr(self, "_sink_seg", None)
+        if seg is not None:
+            if getattr(seg, "timings_source", None) == TIMINGS_SOURCE_ESTIMATED:
+                return True
+            return not getattr(seg, "word_timings", None)
+
+        # Legacy ``--legacy-audio`` path: ``_new_sentence_started`` records the
+        # payload's provenance alongside the word timings it received.
+        source = getattr(self, "current_sentence_timings_source", None)
+        if source == TIMINGS_SOURCE_ESTIMATED:
+            return True
+        if source is None and hasattr(self, "current_word_timings"):
+            return not getattr(self, "current_word_timings", None)
+        return False
+
+    def effective_word_highlight_mode(self) -> int:
+        """Word-highlight mode usable for the sentence currently on screen.
+
+        ``config.WORD_HIGHLIGHT_MODE`` is the user's preference.  This applies
+        the estimated-schedule policy at the point of use, so it follows a
+        voice change without any saved/restore bookkeeping in the renderer:
+
+        * a provider without native timings, or
+        * a single segment a timing-capable provider produced from the
+          estimator,
+
+        is shown with the estimated schedule by default.  Native boundaries
+        are always kept.  Only an explicit ``LUE_ESTIMATED_WORD_HIGHLIGHT=0``
+        falls back to sentence-level highlighting (0).
+        """
+        saved = getattr(self, "_saved_word_highlight_mode", None)
+        mode = saved if saved is not None else config.WORD_HIGHLIGHT_MODE
+        if mode <= 0 or config.ALLOW_ESTIMATED_WORD_HIGHLIGHT:
+            return mode
+        if not self._provider_supports_word_timing():
+            return 0
+        if self._current_segment_uses_estimated_timings():
+            return 0
+        return mode
+
+    def _cycle_word_highlight_mode(self) -> bool:
+        """Cycle the word-highlight preference; returns True for a live change.
+
+        Estimated highlighting is enabled by default, so ``w`` is live for
+        every provider, including Google Cloud's default Chirp 3 HD voice.
+        Only an explicit ``LUE_ESTIMATED_WORD_HIGHLIGHT=0`` keeps the live mode
+        at 0: the preference is still recorded, so ``w`` works as soon as the
+        user re-enables the estimate or selects a timing-capable voice, and a
+        message explains why the highlight did not change.
+        """
+        preference = getattr(self, "_saved_word_highlight_mode", None)
+        if preference is None:
+            preference = config.WORD_HIGHLIGHT_MODE
+        new_mode = (preference + 1) % 3
+
+        if self._word_highlight_is_gated():
+            self._saved_word_highlight_mode = new_mode
+            config.WORD_HIGHLIGHT_MODE = 0
+            logging.info(
+                "Word-highlight preference set to %d for the next timing-capable "
+                "provider; this provider has no native word timings and "
+                "LUE_ESTIMATED_WORD_HIGHLIGHT=0 opts out of the estimate, so "
+                "sentence-level highlighting stays active.",
+                new_mode,
+            )
+            if new_mode > 0:
+                self.console.print(
+                    "[yellow]Estimated word highlighting is disabled "
+                    "(LUE_ESTIMATED_WORD_HIGHLIGHT=0). Unset it to follow the "
+                    "estimated schedule for this voice.[/yellow]"
+                )
+            return False
+
+        config.WORD_HIGHLIGHT_MODE = new_mode
+        return True
+
     async def initialize_tts(self) -> bool:
         """Initializes the selected TTS model."""
         if not self.tts_model:
@@ -333,21 +533,10 @@ class Lue:
         if initialized:
             await self.tts_model.warm_up()
 
-            # Auto-adapt highlight mode based on provider capabilities
-            if hasattr(self.tts_model, "supports_word_timing"):
-                if not self.tts_model.supports_word_timing:
-                    # Provider does not support word timing — save current mode and disable
-                    if self._saved_word_highlight_mode is None:
-                        self._saved_word_highlight_mode = config.WORD_HIGHLIGHT_MODE
-                    config.WORD_HIGHLIGHT_MODE = 0
-                    self.console.print(
-                        "[yellow]Word-level timing not supported by this provider. Using sentence-level highlighting.[/yellow]"
-                    )
-                else:
-                    # Provider supports word timing — restore saved mode if exists
-                    if self._saved_word_highlight_mode is not None:
-                        config.WORD_HIGHLIGHT_MODE = self._saved_word_highlight_mode
-                        self._saved_word_highlight_mode = None  # Clear saved mode after restore
+            # Auto-adapt highlight mode based on provider capabilities.  The
+            # same helper runs after a voice change, so both entry points
+            # cannot disagree.
+            self._apply_word_highlight_gate()
 
             return True
         else:
@@ -1217,7 +1406,20 @@ class Lue:
             return (next_pos, 0.0) if next_pos else None
         local_out = max(0.0, p_p - seg.out_start)
         resume_src = seg.src_offset + local_out * seg.speed
-        if seg.src_duration and resume_src >= seg.src_duration - 0.05:
+        # ``src_duration`` is the *untrimmed* source length.  A trimmed decode
+        # can end earlier, and a paused clock at that produced end would
+        # otherwise seek back into the removed tail: the resumed decode trims
+        # to nothing, producing an inactive zero-length segment with the same
+        # offset, so the next pause snapshots the same point again.  Treat the
+        # end of a *closed* segment's produced output as the sentence end too.
+        # (An open segment is still being appended, so its ``out_duration`` is
+        # the writer's head and not the audible end.)
+        produced_end = (
+            not table.is_open(seg)
+            and seg.out_duration > 0.0
+            and resume_src >= seg.src_offset + seg.out_duration * seg.speed - 0.05
+        )
+        if produced_end or (seg.src_duration and resume_src >= seg.src_duration - 0.05):
             # Too close to the sentence end to be worth seeking: continue with
             # the next sentence rather than replaying the tail (or returning
             # None, which resumes at the *current* sentence start).
@@ -1339,7 +1541,16 @@ class Lue:
                 await asyncio.sleep(0.05)
 
     def _load_segment_words(self, seg):
-        """Populate ``current_sentence_words`` from the segment's source sentence."""
+        """Populate ``current_sentence_words`` from the segment's source sentence.
+
+        Uses :func:`content_parser.sentence_words`, the same predicate the
+        renderer and the legacy path use, so the index space cannot drift.
+
+        The old abbreviation-fragment merge that used to live here is gone
+        because it was dead: ``split_into_sentences`` protects abbreviation
+        periods before splitting, so it can never return a bare ``"Mr."``
+        fragment for the merge to join.
+        """
         try:
             c, p, s = seg.pos
             sentences = content_parser.split_into_sentences(self.chapters[c][p])
@@ -1347,65 +1558,62 @@ class Lue:
         except (TypeError, IndexError, AttributeError):
             self.current_sentence_words = []
             return
-        # Mirror the producer's abbreviation-fragment merge so the word count
-        # matches the merged audio the segment was decoded from.
-        try:
-            if (re.fullmatch(audio.ABBREVIATION_PATTERN, text.strip())
-                    and s + 1 < len(sentences)):
-                text = text + " " + sentences[s + 1]
-        except re.error:
-            pass
-        self.current_sentence_words = [
-            token for token in text.split() if re.search(r'[a-zA-Z0-9]', token)
-        ]
+        self.current_sentence_words = content_parser.sentence_words(text)
 
-    def _word_index_for_segment(self, seg, local_src, local_out):
+    def _word_index_for_segment(self, seg, local_src, local_out, mapping=None,
+                                at_end=False, is_open=False):
         """Compute the source-domain word index for ``local_src`` (spec-v3 §4.4).
 
         Mirrors the legacy algorithm but works in source/TTS seconds, mapped
         back from the output clock via ``local_src``.
+
+        ``mapping`` overrides ``seg.word_mapping`` when the caller has rebuilt
+        it for the *displayed* token list (``mapping_for_displayed_words``);
+        the segment's own mapping indexes the spoken tokens, which differ
+        whenever ``sanitize_text_for_tts`` split a joined token.
+
+        ``at_end`` is set by :meth:`_update_highlight_from_sink` once a closed
+        segment's produced output is exhausted.  Holding the final displayed
+        word at the audible end keeps the highlight truthful at that boundary.
+
+        ``is_open`` says whether the writer is still appending to the segment.
+        It only affects the trimmed-schedule correction: an open segment's
+        ``out_duration`` is the writer's head, not the produced end, so
+        rescaling against it would pull the highlight backwards as chunks
+        arrive.  See :func:`timing_calculator.estimated_schedule_scale`.
+
+        A *synthetic* schedule (``seg.timings_source == "estimated"``) is
+        spread over the untrimmed source file, so with trailing-silence
+        trimming enabled it is queried at a proportionally later source time;
+        otherwise its tail falls past the produced end and the sentence's last
+        words are never shown.  Provider boundaries, and payloads of unknown
+        provenance, are used unchanged.
         """
         total_words = len(self.current_sentence_words)
         if total_words == 0:
             return None
+        if at_end:
+            return total_words - 1
 
         timings = seg.word_timings
         if timings:
-            tts_idx = None
-            for i, (_w, start, end) in enumerate(timings):
-                if start <= local_src < end:
-                    tts_idx = i
-                    break
-            if tts_idx is None:
-                max_end = max((end for _w, _s, end in timings), default=0.0)
-                tts_idx = len(timings) - 1 if local_src >= max_end else 0
+            try:
+                return Lue._word_index_from_timings(
+                    self, seg, local_src, timings, mapping, is_open=is_open
+                )
+            except (TypeError, ValueError, IndexError):
+                # A cache sidecar written by an older version can hold a
+                # malformed timing entry.  The 20 Hz loop swallows exceptions,
+                # which would freeze the highlight for the whole sentence;
+                # fall through to the equal-split schedule instead, which only
+                # needs the durations this segment already validated.
+                pass
 
-            mapping = seg.word_mapping
-            if mapping:
-                mapped = [oi for oi, ti in enumerate(mapping) if ti == tts_idx]
-                if mapped:
-                    if len(mapped) == 1:
-                        return min(mapped[0], total_words - 1)
-                    start = timings[tts_idx][1]
-                    end = timings[tts_idx][2]
-                    span = end - start
-                    if span > 0:
-                        per = span / len(mapped)
-                        sub = max(0, min(int((local_src - start) / per), len(mapped) - 1))
-                        return min(mapped[sub], total_words - 1)
-                    return min(mapped[-1], total_words - 1)
-                # No displayed token owns this spoken word on its own:
-                # ``sanitize_text_for_tts`` splits hyphen-/dash-joined tokens
-                # ("word-another", "past—it") into several spoken words and
-                # only the first carries the token's mapping entry.  Indexing
-                # the displayed list with the spoken index drifts one word
-                # ahead per joined token, so stay on the owning token — the
-                # same guard ``select_highlight_word`` applies on the legacy
-                # path.
-                return min(owner_word_index(mapping, tts_idx), total_words - 1)
-            return min(tts_idx, total_words - 1)
-
-        # No word timings: equal split over the source (or output) duration.
+        # No word timings (or none usable): equal split over the source (or
+        # output) duration.  Trailing-silence trimming does not rescale this
+        # branch: without a schedule there is nothing to map onto the trimmed
+        # span, and the closed-segment final hold below still guarantees the
+        # last word is shown at the audible end.
         use_src = bool(seg.src_duration and seg.src_duration > 0)
         span = seg.src_duration if use_src else seg.out_duration
         if span and span > 0:
@@ -1414,6 +1622,79 @@ class Lue:
                 bar = local_src if use_src else local_out
                 return min(int(bar / per), total_words - 1)
         return 0
+
+    def _word_index_from_timings(self, seg, local_src, timings, mapping,
+                                 is_open=False):
+        """Map a source-domain time through a segment's timing schedule.
+
+        Split out from :meth:`_word_index_for_segment` so malformed cached
+        entries can be caught in one place without duplicating the fallback.
+        ``timings`` has already been confirmed truthy; the caller catches
+        ``TypeError``/``ValueError``/``IndexError`` from a bad entry and uses
+        the equal-split branch instead.
+
+        ``schedule_duration`` is the schedule's own end (its last usable
+        ``end``), so the trim correction anchors the produced clip's end onto
+        the moment the schedule stops speaking rather than onto the measured
+        file length.  A stale cached sidecar can claim more audio than the file
+        has; anchoring on the source would leave that schedule's final words
+        unreachable and the closed-segment end hold would jump over them.
+        """
+        scale = estimated_schedule_scale(
+            getattr(seg, "timings_source", None),
+            src_duration=seg.src_duration,
+            src_offset=seg.src_offset,
+            out_duration=seg.out_duration,
+            speed=seg.speed,
+            trim_enabled=config.TRIM_SILENCE,
+            is_open=is_open,
+            schedule_duration=timing_schedule_end(timings),
+        )
+        schedule_src = local_src * scale if scale > 1.0 else local_src
+        # ``spoken_word_at`` holds the word that just finished when the clock
+        # lands in a pause between two words (the fallback schedule leaves one
+        # after clause punctuation), instead of falling back to the first word
+        # of the sentence.
+        tts_idx = spoken_word_at(timings, schedule_src)
+        if tts_idx is None:  # before the first word starts
+            tts_idx = 0
+
+        if mapping is None:
+            mapping = seg.word_mapping
+        if mapping and (
+            not isinstance(mapping, (list, tuple))
+            or any(
+                isinstance(item, bool)
+                or not isinstance(item, int)
+                or item < 0
+                for item in mapping
+            )
+        ):
+            mapping = None
+        if mapping:
+            mapped = [oi for oi, ti in enumerate(mapping) if ti == tts_idx]
+            if mapped:
+                if len(mapped) == 1:
+                    return min(mapped[0], len(self.current_sentence_words) - 1)
+                start = timings[tts_idx][1]
+                end = timings[tts_idx][2]
+                span = end - start
+                if span > 0:
+                    per = span / len(mapped)
+                    sub = max(0, min(int((schedule_src - start) / per), len(mapped) - 1))
+                    return min(mapped[sub], len(self.current_sentence_words) - 1)
+                return min(mapped[-1], len(self.current_sentence_words) - 1)
+            # No displayed token owns this spoken word on its own:
+            # ``sanitize_text_for_tts`` splits hyphen-/dash-joined tokens
+            # ("word-another", "past—it") into several spoken words and
+            # only the first carries the token's mapping entry.  Indexing
+            # the displayed list with the spoken index drifts one word
+            # ahead per joined token, so stay on the owning token — the
+            # same guard ``select_highlight_word`` applies on the legacy
+            # path.
+            return min(owner_word_index(mapping, tts_idx),
+                       len(self.current_sentence_words) - 1)
+        return min(tts_idx, len(self.current_sentence_words) - 1)
 
     def _update_highlight_from_sink(self):
         """Advance the visible sentence/word from the sink clock (spec-v3 §4.4)."""
@@ -1433,17 +1714,59 @@ class Lue:
             return
         if seg.is_silence or seg.pos is None:
             return
-        if getattr(self, '_sink_seg', None) is not seg:
+        segment_changed = getattr(self, '_sink_seg', None) is not seg
+        if segment_changed:
             self.chapter_idx, self.paragraph_idx, self.sentence_idx = seg.pos
             self.ui_word_idx = 0
             self._load_segment_words(seg)
             self._sink_seg = seg
+            # seg.word_mapping indexes the sanitized TTS tokens, but the
+            # displayed sentence can tokenize differently (sanitize splits
+            # hyphen-joined tokens, e.g. "state-of-the-art" -> 4 words).
+            # Rebuild it for the displayed tokens exactly like the legacy
+            # path does in ``_new_sentence_started``; without this the
+            # highlight drifts ahead from the first split token on.
+            try:
+                self._sink_display_mapping = mapping_for_displayed_words(
+                    self.current_sentence_words,
+                    {"word_timings": seg.word_timings,
+                     "word_mapping": seg.word_mapping},
+                )
+            except Exception:  # noqa: BLE001
+                self._sink_display_mapping = None
         local_out = max(0.0, p_pos - seg.out_start)
         speed = seg.speed or 1.0
         local_src = seg.src_offset + local_out * speed
-        idx = self._word_index_for_segment(seg, local_src, local_out)
-        if idx is not None and idx != self.ui_word_idx:
+        at_end = (
+            seg.out_duration > 0.0
+            and not table.is_open(seg)
+            and local_out >= seg.out_duration - 1e-9
+        )
+        idx = self._word_index_for_segment(seg, local_src, local_out,
+                                           mapping=self._sink_display_mapping,
+                                           at_end=at_end,
+                                           is_open=table.is_open(seg))
+        if idx is None:
+            return
+        if segment_changed:
+            # A new row owns the highlight from its own first tick: this is a
+            # fresh sentence or a resumed mid-sentence decode, and its mapped
+            # index is the word that is actually audible now.
             self.ui_word_idx = idx
+        elif at_end:
+            # The produced clip is exhausted; holding the final word is a hard
+            # requirement (spec-v3 §7.3).  The tick cap below may have been
+            # unable to catch up if the segment closed at the very end, so the
+            # final hold is allowed to complete the catch-up immediately.
+            self.ui_word_idx = idx
+        elif idx > self.ui_word_idx:
+            # Smooth, monotonic catch-up to the closed-segment correction.
+            self.ui_word_idx = min(
+                idx, self.ui_word_idx + _MAX_WORD_STEPS_PER_UPDATE
+            )
+        # ``idx < self.ui_word_idx`` is held: the clock is monotonic, so a
+        # backwards step can only come from a mapping change, never from
+        # playback, and the highlight must not regress.
 
     def _update_highlight_legacy(self):
         """Legacy wall-clock highlight (``--legacy-audio`` path only)."""
@@ -1723,9 +2046,10 @@ class Lue:
 
                     sentences = content_parser.split_into_sentences(self.chapters[c][p])
                     current_text = sentences[s]
-                    # Use improved word filtering that excludes punctuation-only tokens
-                    # but still preserves all text visually
-                    self.current_sentence_words = [token for token in current_text.split() if re.search(r'[a-zA-Z0-9]', token)]
+                    # One entry per speakable token, from the same helper the
+                    # sink path and the renderer use (see
+                    # ``content_parser.sentence_words``).
+                    self.current_sentence_words = content_parser.sentence_words(current_text)
                     self.current_sentence_duration = timing_info.get("speech_duration") or duration
                     self.current_word_start_time = asyncio.get_event_loop().time()
                     
@@ -1743,6 +2067,12 @@ class Lue:
                     else:
                         self.current_word_timings = None
                         self.current_word_mapping = None
+                    # Provenance of the schedule, used by
+                    # ``effective_word_highlight_mode`` to keep an estimated
+                    # fallback at sentence level when the opt-in is unset.
+                    self.current_sentence_timings_source = timing_info.get(
+                        "timings_source"
+                    )
                 elif command_name == 'click_jump':
                     if clicked_position := self._find_sentence_at_click(*data):
                         self.first_sentence_jump = False
@@ -1910,8 +2240,11 @@ class Lue:
                 # Force immediate UI update
                 asyncio.create_task(ui.display_ui(self))
             elif cmd == 'toggle_word_highlight':
-                # Cycle through word highlighting modes: 0=off, 1=normal, 2=standout
-                config.WORD_HIGHLIGHT_MODE = (config.WORD_HIGHLIGHT_MODE + 1) % 3
+                # Cycle through word highlighting modes: 0=off, 1=normal,
+                # 2=standout.  Word highlighting (including the estimated
+                # schedule) is live by default; only an explicit
+                # LUE_ESTIMATED_WORD_HIGHLIGHT=0 keeps the live mode at 0.
+                self._cycle_word_highlight_mode()
                 # Force immediate UI update
                 asyncio.create_task(ui.display_ui(self))
             elif 'next' in cmd or 'prev' in cmd:

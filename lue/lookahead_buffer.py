@@ -13,14 +13,18 @@ import re
 from typing import Optional, Tuple
 
 from . import config, content_parser
+from .timing_calculator import (
+    process_tts_timing_data,
+    timing_has_measured_duration,
+    timing_native_word_timings,
+    timing_total_duration,
+)
 
 log = logging.getLogger(__name__)
 
-# Reuse these patterns from audio.py for fragment merging
-ABBREVIATION_PATTERN = (
-    r"\b(Mr|Mrs|Ms|Dr|Prof|Rev|Hon|Jr|Sr|Cpl|Sgt|Gen|Col|Capt|Lt|Pvt|"
-    r"vs|viz|Co|Inc|Ltd|Corp|St|Ave|Blvd)\."
-)
+# Same pattern the splitter and audio.py use, from the single definition in
+# content_parser, so fragment detection cannot drift between them.
+ABBREVIATION_PATTERN = content_parser.ABBREVIATION_PATTERN
 
 # Type alias for position tuples
 Position = Tuple[int, int, int]  # (chapter_idx, paragraph_idx, sentence_idx)
@@ -401,6 +405,15 @@ class LookaheadBuffer:
                 # Buffer drained unexpectedly — means shutdown or end
                 break
 
+            if result.skipped:
+                # Nothing speakable: no audio to enqueue, and not an error.
+                log.debug(
+                    "Skipping unspeakable sentence %s", result.sentence_idx
+                )
+                any_success = True
+                self._advance_past(sentence_pos, merged)
+                continue
+
             if result.success:
                 # Enqueue the result item
                 c, p, s = result.sentence_idx
@@ -454,6 +467,7 @@ class LookaheadBuffer:
         if text is None:
             if next_pos is None:
                 self._is_at_end = True
+            await asyncio.sleep(0)
             return True
 
         # Empty/blank text — advance
@@ -462,12 +476,30 @@ class LookaheadBuffer:
                 self._is_at_end = True
             else:
                 self._lookahead_pos = next_pos
+            await asyncio.sleep(0)
             return True
 
         original_text = text
 
         # Sanitize for TTS
         sanitized_text = content_parser.sanitize_text_for_tts(original_text)
+
+        # Nothing speakable left after sanitizing (punctuation/emoji-only).
+        # Advance past it without generating audio and without counting an
+        # error -- this is a normal, expected condition.
+        if not content_parser.is_speakable_for_tts(sanitized_text):
+            log.debug(
+                "Skipping unspeakable sentence at %s: '%s...'", (c, p, s),
+                original_text[:50],
+            )
+            if next_pos is None:
+                self._is_at_end = True
+            else:
+                self._lookahead_pos = next_pos
+            # Yield so a long decorative run (e.g. a page of "***") cannot
+            # starve the player/refill tasks sharing this event loop.
+            await asyncio.sleep(0)
+            return True
 
         # Temp file path
         self._seq_counter += 1
@@ -480,6 +512,7 @@ class LookaheadBuffer:
         timing_info = None
         duration = 0.0
         cache_hit = False
+        cache_stale = False
 
         try:
             # --- Cache lookup ---
@@ -496,6 +529,9 @@ class LookaheadBuffer:
                         timing_info = hit.timing_info
                         duration = hit.duration
                         cache_hit = True
+                        cache_stale = bool(
+                            getattr(hit, "stale_duration", False)
+                        )
                 except Exception:
                     pass
 
@@ -517,33 +553,74 @@ class LookaheadBuffer:
                 else:
                     await tts.generate_audio(sanitized_text, temp_path)
 
-                # Get duration
-                if timing_info is not None:
-                    duration = timing_info.get("total_duration", 0)
-                    if not duration or duration <= 0:
-                        duration = await self._get_audio_duration(temp_path)
-                else:
-                    duration = await self._get_audio_duration(temp_path)
+            # A sidecar written before the frame-sum probe claims a measured
+            # duration that is really the container header's estimate; for a
+            # concatenated MP3 that can be seconds short.  Re-measure it once
+            # and re-derive the schedule when the two disagree, then rewrite
+            # the entry so later hits stay probe-free.
+            if cache_stale:
+                measured = await self._get_audio_duration(temp_path)
+                if measured > 0:
+                    from .audio import durations_agree
 
-                # Store in cache
-                if (
-                    config.TTS_CACHE_ENABLED
-                    and hasattr(self._reader, "tts_cache")
-                    and self._reader.tts_cache is not None
-                    and timing_info is not None
-                ):
+                    if not durations_agree(measured, duration):
+                        duration = measured
+                        timing_info = process_tts_timing_data(
+                            sanitized_text,
+                            timing_native_word_timings(timing_info),
+                            duration,
+                        )
                     try:
                         self._reader.tts_cache.store(
                             sanitized_text, temp_path, timing_info
                         )
                     except Exception:
                         pass
+                cache_stale = False
 
-            # Fallback timing_info if still None
-            if timing_info is None:
-                from .timing_calculator import process_tts_timing_data
+            # Resolve the duration.  A provider (or a cache sidecar) may hand
+            # back an estimator payload -- ``{}``, no usable total, or
+            # ``duration_source`` "estimated"/"unknown".  Its 0.3 s/word guess
+            # must not become the queue item's duration.  Probe the file and,
+            # when that succeeds, re-derive the payload against the measurement
+            # so the queue item and the timing dict describe one length.  The
+            # probe supplies the missing *length* only: provider boundaries are
+            # kept, and a synthetic schedule is rebuilt (see
+            # ``timing_native_word_timings``).  If ffprobe yields nothing, keep
+            # the payload as-is (fallback).
+            if timing_has_measured_duration(timing_info):
+                duration = timing_total_duration(timing_info) or 0.0
+            else:
+                measured = await self._get_audio_duration(temp_path)
+                if measured > 0:
+                    duration = measured
+                    timing_info = process_tts_timing_data(
+                        sanitized_text,
+                        timing_native_word_timings(timing_info),
+                        duration,
+                    )
+                elif timing_info:
+                    duration = timing_total_duration(timing_info) or 0.0
+                else:
+                    timing_info = process_tts_timing_data(
+                        sanitized_text, [], 0.0
+                    )
+                    duration = timing_total_duration(timing_info) or 0.0
 
-                timing_info = process_tts_timing_data(original_text, [], duration)
+            # Store in cache (including a re-estimated payload).
+            if (
+                not cache_hit
+                and config.TTS_CACHE_ENABLED
+                and hasattr(self._reader, "tts_cache")
+                and self._reader.tts_cache is not None
+                and timing_info
+            ):
+                try:
+                    self._reader.tts_cache.store(
+                        sanitized_text, temp_path, timing_info
+                    )
+                except Exception:
+                    pass
 
             # Enqueue
             await asyncio.wait_for(
@@ -637,31 +714,20 @@ class LookaheadBuffer:
             return 0
 
     async def _get_audio_duration(self, file_path: str) -> float:
-        """Get audio duration via ffprobe (fallback)."""
-        import subprocess
+        """Measure ``file_path`` with the shared ffprobe helper.
+
+        Returns ``0.0`` when the duration cannot be measured, which is what
+        the callers in this module treat as "no measurement".  The shared
+        helper sums decoded MP3 frames, so a concatenated/VBR file does not
+        come back seconds short (see :func:`lue.audio.get_audio_duration`).
+        """
+        from .audio import get_audio_duration
 
         try:
-            command = [
-                "ffprobe",
-                "-v",
-                "error",
-                "-show_entries",
-                "format=duration",
-                "-of",
-                "default=noprint_wrappers=1:nokey=1",
-                file_path,
-            ]
-            process = await asyncio.create_subprocess_exec(
-                *command,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-            )
-            stdout, _ = await process.communicate()
-            if process.returncode != 0:
-                return 0.0
-            return float(stdout.decode().strip())
-        except Exception:
+            measured = await get_audio_duration(file_path)
+        except Exception:  # noqa: BLE001 - a probe failure is not fatal here
             return 0.0
+        return measured or 0.0
 
     def _cleanup_temp_files(self) -> None:
         """Delete all lookahead temp files for this session."""

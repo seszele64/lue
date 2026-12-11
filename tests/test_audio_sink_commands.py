@@ -8,6 +8,7 @@ startup (silent TTS).  See diagnosis: ``lue/audio_sink.py``.
 from __future__ import annotations
 
 import asyncio
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -16,10 +17,14 @@ from unittest.mock import Mock
 
 import pytest
 
-from lue import audio, audio_sink, config
+from lue import audio, audio_sink, config, content_parser
 from lue import __main__ as cli_main
 from lue.reader import Lue
-from lue.timing_calculator import select_highlight_word
+from lue.timing_calculator import (
+    mapping_for_displayed_words,
+    process_tts_timing_data,
+    select_highlight_word,
+)
 
 
 # ── build_decode_command / build_decode_filter ─────────────────────────────
@@ -680,6 +685,98 @@ def test_word_index_clamps_before_first_timing():
 
     # Without the max(0, ..) clamp this returns mapped[-1] (1).
     assert Lue._word_index_for_segment(reader, seg, 0.5, 0.5) == 0
+
+
+# ── W4: sink highlight must index the *displayed* words, not spoken ones ──
+
+# Hyphen-joined ("state-of-the-art", "$10-20") and em-dash-joined ("past—it")
+# tokens are split by ``sanitize_text_for_tts`` before they are spoken, so the
+# segment's ``word_mapping`` indexes the spoken token list.  The sink path used
+# it directly, which put the highlight one word further ahead for every joined
+# token earlier in the sentence; the legacy path rebuilds it for the displayed
+# tokens.  This asserts the two paths agree on every spoken word.
+_SPLIT_TOKEN_SENTENCE = "The state-of-the-art model cost $10-20 past\u2014it."
+
+
+def _displayed_and_timing_info(sentence):
+    displayed = [
+        token
+        for token in content_parser.split_into_sentences(sentence)[0].split()
+        if re.search(r"[a-zA-Z0-9]", token)
+    ]
+    # What the engine actually speaks, and the mapping stored on the segment.
+    spoken = content_parser.sanitize_text_for_tts(sentence)
+    spoken_words = [
+        word for word in spoken.split() if re.search(r"[a-zA-Z0-9]", word)
+    ]
+    timings = [(w, i * 0.3, i * 0.3 + 0.28) for i, w in enumerate(spoken_words)]
+    return displayed, process_tts_timing_data(spoken, timings)
+
+
+@pytest.mark.parametrize("speed,src_offset", [(1.0, 0.0), (1.5, 0.0), (1.5, 0.4)])
+async def test_sink_highlight_matches_legacy_on_split_tokens(speed, src_offset):
+    displayed, timing_info = _displayed_and_timing_info(_SPLIT_TOKEN_SENTENCE)
+    timings = timing_info["word_timings"]
+    duration = timings[-1][2]
+
+    seg = audio_sink.Segment(
+        generation=1,
+        pos=(0, 0, 0),
+        out_start=0.0,
+        out_duration=duration / speed,
+        src_duration=duration,
+        src_offset=src_offset,
+        speed=speed,
+        word_timings=timings,
+        word_mapping=timing_info["word_mapping"],  # spoken-indexed, as produced
+    )
+    table = audio_sink.SegmentTable()
+    table.open_segment(seg)
+    table.close_segment()
+
+    reader = SimpleNamespace(
+        chapters=[[_SPLIT_TOKEN_SENTENCE]],
+        current_sentence_words=[],
+        ui_word_idx=0,
+        audio_generation=1,
+        _sink_seg=None,
+        pending_restart_task=None,
+        segment_table=table,
+    )
+    reader._load_segment_words = MethodType(Lue._load_segment_words, reader)
+    reader._word_index_for_segment = MethodType(
+        Lue._word_index_for_segment, reader
+    )
+
+    expected_mapping = mapping_for_displayed_words(displayed, timing_info)
+    naive_mismatches = 0
+    for word, start, end in timings:
+        src_time = (start + end) / 2
+        if src_time < src_offset:
+            # The segment starts part-way into the sentence, so this word is
+            # never played from it; the sink cannot be asked about it.
+            continue
+        legacy = select_highlight_word(
+            timings, expected_mapping, src_time, len(displayed), duration
+        )
+        naive = select_highlight_word(
+            timings, timing_info["word_mapping"], src_time, len(displayed), duration
+        )
+        if naive != legacy:
+            naive_mismatches += 1
+
+        # The sink clock runs in output seconds; map back to source seconds.
+        reader.sink_clock = _StaticClock(seg.out_start + (src_time - src_offset) / speed)
+        Lue._update_highlight_from_sink(reader)
+        assert displayed[reader.ui_word_idx] == displayed[legacy], (
+            f"spoken word {word!r} at src={src_time:.2f}s: sink highlighted "
+            f"{displayed[reader.ui_word_idx]!r}, legacy {displayed[legacy]!r}"
+        )
+
+    # Guard the guard: the spoken-indexed mapping really does drift here, so
+    # this test fails if the sink path stops rebuilding the mapping.
+    assert naive_mismatches > 0
+    assert reader._sink_display_mapping == expected_mapping
 
 
 # ── W3: pause in silence / at the very end resumes the next sentence ───────
