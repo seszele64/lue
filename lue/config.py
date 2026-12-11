@@ -75,6 +75,8 @@ TTS_VOICES = {
     # Google Cloud TTS: a Chirp 3 HD voice; the locale is derived from the
     # name (``en-US``).  The provider module is ``tts/google_cloud_tts.py``,
     # so discovery also exposes it on the CLI as ``--tts google_cloud``.
+    # Helperbird TTS (legacy MultiTTS-compatible proxy): an Edge voice name.
+    "helperbird": "en-US-AriaNeural",
     "googlecloud": "en-US-Chirp3-HD-Aoede",
 }
 
@@ -394,6 +396,56 @@ SPEECHIFY_TTS_MAX_RETRIES = max(min(_spc_retries_raw, 10), 0) if _spc_retries_ra
 # when the server sends one and is longer than this schedule.
 _spc_delay_raw = float(os.environ.get("LUE_SPEECHIFY_TTS_RETRY_BASE_DELAY", "1.0"))
 SPEECHIFY_TTS_RETRY_BASE_DELAY = max(_spc_delay_raw, 0.1) if _spc_delay_raw > 0 else 1.0
+
+# Helperbird TTS settings (GET https://tts2.harhara.eu/tts)
+# Legacy, MultiTTS-compatible query-string endpoint.  The text travels in the
+# URL, so long input is chunked to keep the request line within the ~8 KB that
+# proxies commonly accept (worst case here is CJK, which percent-encodes to
+# nine characters per source character).
+HELPERBIRD_TTS_MAX_CHARS = 800
+
+# Default voice (an Edge voice name such as ``en-US-AriaNeural``).  The
+# ``HELPERBIRD_TTS_VOICE`` environment variable wins over the mapping, and
+# ``--voice`` wins over both (applied by the provider).
+HELPERBIRD_TTS_VOICE = (
+    (os.environ.get("HELPERBIRD_TTS_VOICE", "") or "").strip()
+    or TTS_VOICES.get("helperbird")
+    or "en-US-AriaNeural"
+)
+
+# The endpoint's own speed slider (0-100), NOT lue's ``--speed``: lue applies
+# playback speed with an ffmpeg atempo filter, so this value only controls how
+# the server synthesises the audio.  50 is the neutral setting used by the
+# MultiTTS template.
+try:
+    _hb_speed_raw = int(os.environ.get("LUE_HELPERBIRD_TTS_SPEED", "50"))
+except ValueError:
+    _hb_speed_raw = 50
+HELPERBIRD_TTS_SPEED = min(max(_hb_speed_raw, 0), 100)
+
+# Per-request generation timeout (seconds).
+try:
+    _hb_timeout_raw = float(os.environ.get("HELPERBIRD_TTS_TIMEOUT", "30"))
+except ValueError:
+    _hb_timeout_raw = 30.0
+HELPERBIRD_TTS_TIMEOUT = max(_hb_timeout_raw, 5.0) if _hb_timeout_raw > 0 else 30.0
+
+# Maximum retry attempts for transient failures (timeouts, connection
+# errors, server errors, rate limits).
+try:
+    _hb_retries_raw = int(os.environ.get("LUE_HELPERBIRD_TTS_MAX_RETRIES", "3"))
+except ValueError:
+    _hb_retries_raw = 3
+HELPERBIRD_TTS_MAX_RETRIES = (
+    max(min(_hb_retries_raw, 10), 0) if _hb_retries_raw >= 0 else 3
+)
+
+# Base delay in seconds for exponential backoff.
+try:
+    _hb_delay_raw = float(os.environ.get("LUE_HELPERBIRD_TTS_RETRY_BASE_DELAY", "1.0"))
+except ValueError:
+    _hb_delay_raw = 1.0
+HELPERBIRD_TTS_RETRY_BASE_DELAY = max(_hb_delay_raw, 0.1) if _hb_delay_raw > 0 else 1.0
 
 # Google Cloud TTS settings (POST
 # https://texttospeech.googleapis.com/v1/text:synthesize)
