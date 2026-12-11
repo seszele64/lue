@@ -129,9 +129,20 @@ class UIColors:
         cls.SPEED_READING_TEXT = "bold black"
         cls.SELECTION_HIGHLIGHT = "on grey50"
     
+class UILayout:
+    """Coarse, additive layout knobs supplied by a theme's ``[layout]`` table."""
+
+    MODE = "full"
+    PROGRESS_BAR_WIDTH = 10
+    PANEL_PADDING = 4
+    SHOW_TITLE = True
+    SHOW_SUBTITLE = True
+    SHOW_PROGRESS = True
+
 # Create global instances for easy access
 ICONS = UIIcons()
 COLORS = UIColors()
+LAYOUT = UILayout()
 
 # Uncomment one of these to apply a different theme:
 # COLORS.apply_black_theme()

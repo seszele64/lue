@@ -24,7 +24,8 @@
   "display_controls": {
     "toggle_auto_scroll": "a",
     "cycle_ui_complexity": "v",
-    "toggle_chapter_index": "c"
+    "toggle_chapter_index": "c",
+    "reload_theme": "R"
   },
   "application": {
     "quit": "q",

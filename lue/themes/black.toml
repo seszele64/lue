@@ -1,0 +1,40 @@
+schema = "lue.theme.v1"
+extends = "default"
+
+[meta]
+name = "black"
+description = "Monochrome dark theme suitable for bright backgrounds"
+
+[colors]
+playing_status = "white"
+paused_status = "white"
+auto_scroll_enabled = "white"
+auto_scroll_disabled = "white"
+control_keys = "white"
+control_icons = "white"
+arrow_icons = "white"
+quit_icon = "white"
+separators = "white"
+panel_border = "white"
+panel_title = "white"
+progress_bar = "white"
+text_normal = "white"
+text_highlight = "grey78"
+text_highlight_underline = "underline grey78"
+text_highlight_reverse = "reverse"
+text_highlight_background = "black on grey78"
+text_highlight_outline = "bold reverse"
+word_highlight = "white"
+word_highlight_standout = "black on white"
+word_highlight_underline = "underline"
+word_highlight_reverse = "reverse"
+word_highlight_outline = "bold reverse"
+speed_reading_text = "bold white"
+selection_highlight = "on grey50"
+overlay_border = "white"
+overlay_title = "white"
+overlay_selection = "reverse white"
+
+[icons]
+
+[layout]

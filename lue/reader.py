@@ -9,7 +9,7 @@ from rich.console import Console
 from rich.text import Text
 import platformdirs
 
-from . import config, content_parser, progress_manager, audio, ui, input_handler, audio_sink
+from . import config, config_loader, content_parser, progress_manager, audio, ui, input_handler, audio_sink, theme
 from .tts.base import TTSBase
 from .timing_calculator import (
     mapping_for_displayed_words,
@@ -315,6 +315,7 @@ class Lue:
         
         # Rendering state
         self.last_rendered_state = None
+        self._theme_generation = 0
         self.last_terminal_size = None
         self.render_lock = asyncio.Lock()
         self._layout_needs_update = self.speed_reading_enabled
@@ -812,6 +813,33 @@ class Lue:
         self.playback_speed = new_speed
         self._save_extended_progress()
         return True
+
+    def _reload_theme(self):
+        """Re-read config and theme; apply only a fully validated candidate.
+
+        Failure leaves the current theme, generation and render cache intact,
+        and nothing is ever written back to disk.
+        """
+        try:
+            cfg = config_loader.load_config(console=getattr(self, "console", None))
+            selected = theme.resolve_theme_choice(
+                getattr(config, "THEME_CLI", None),
+                os.environ.get("LUE_THEME"),
+                cfg.ui.theme,
+            )
+            spec, warnings = theme.build_theme(
+                selected, strict=bool(getattr(config, "THEME_STRICT", False))
+            )
+            config_loader.apply_config(cfg)
+            theme.apply_theme(spec)
+            for warning in warnings:
+                logging.warning("Theme warning: %s", warning)
+        except Exception as exc:
+            logging.warning("Theme reload failed; keeping previous theme: %s", exc)
+            return
+        config.THEME_NAME = selected
+        self._theme_generation = getattr(self, "_theme_generation", 0) + 1
+        self.last_rendered_state = None
 
     def _get_speed_display(self):
         """Get the speed display string for UI using superscript characters with middle dot and fixed decimal places."""
@@ -1592,7 +1620,12 @@ class Lue:
                 self.command_received_event.set()
 
             if not cmd: continue
-            
+
+            if cmd == 'reload_theme':
+                self._reload_theme()
+                asyncio.create_task(ui.display_ui(self))
+                continue
+
             if cmd == 'toggle_recent_menu':
                 self.show_recent_menu = not self.show_recent_menu
                 if self.show_recent_menu:

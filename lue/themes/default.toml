@@ -1,0 +1,61 @@
+schema = "lue.theme.v1"
+
+[meta]
+name = "default"
+description = "The default colourful Lue theme"
+
+[colors]
+playing_status = "green"
+paused_status = "yellow"
+auto_scroll_enabled = "magenta"
+auto_scroll_disabled = "blue"
+control_keys = "white"
+control_icons = "green"
+arrow_icons = "blue"
+quit_icon = "red"
+separators = "bright_blue"
+panel_border = "bright_blue"
+panel_title = "bold blue"
+text_normal = "white"
+text_highlight = "bold magenta"
+text_highlight_underline = "underline magenta"
+text_highlight_reverse = "reverse"
+text_highlight_background = "bright_white on magenta"
+text_highlight_outline = "bold reverse"
+word_highlight = "bold yellow"
+word_highlight_standout = "black on bright_yellow"
+word_highlight_underline = "underline"
+word_highlight_reverse = "reverse"
+word_highlight_outline = "bold reverse"
+speed_reading_text = "bold white"
+selection_highlight = "reverse"
+progress_bar = "bold blue"
+overlay_border = "cyan"
+overlay_title = "bold cyan"
+overlay_selection = "reverse bold cyan"
+
+[icons]
+playing = "▶"
+paused = "⏸"
+auto_scroll = "▼"
+manual_mode = "⏹"
+highlight_up = "⇈"
+highlight_down = "⇊"
+row_navigation = "↑↓"
+page_navigation = "↑↓"
+quit = "⏻"
+separator = "⸱"
+selection_prefix = ">"
+progress_filled = "▓"
+progress_empty = "░"
+line_separator_long = "───"
+line_separator_medium = "──"
+line_separator_short = "─"
+
+[layout]
+mode = "full"
+progress_bar_width = 10
+panel_padding = 4
+show_title = true
+show_subtitle = true
+show_progress = true

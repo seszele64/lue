@@ -32,7 +32,8 @@ DEFAULT_KEYBOARD_SHORTCUTS = {
     "display_controls": {
         "toggle_auto_scroll": "a",
         "cycle_ui_complexity": "v",
-        "toggle_chapter_index": "c"
+        "toggle_chapter_index": "c",
+        "reload_theme": "R"
     },
     "application": {
         "quit": "q",
@@ -206,6 +207,8 @@ def _process_normal_key(reader, data):
         cmd = 'cycle_ui_complexity'
     elif _matches_shortcut(data, display_shortcuts.get("toggle_chapter_index", "c")):
         cmd = 'toggle_chapter_index'
+    elif _matches_shortcut(data, display_shortcuts.get("reload_theme", "R")):
+        cmd = 'reload_theme'
 
     if cmd:
         reader.post_command(cmd)

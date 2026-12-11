@@ -7,3 +7,4 @@ recursive-include lue *.py
 recursive-include lue *.typed
 recursive-include lue *.txt
 recursive-include lue *.json
+recursive-include lue/themes *.toml

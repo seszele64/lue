@@ -17,7 +17,7 @@ except ImportError:
     from importlib_resources import files
 from rich.console import Console
 from .reader import Lue
-from . import config, progress_manager, input_handler
+from . import config, config_loader, input_handler, progress_manager, theme
 from .tts_manager import TTSManager, get_default_tts_model_name
 
 def get_keyboard_shortcuts_file(keys_arg):
@@ -197,6 +197,19 @@ async def main():
         choices=[0, 1, 2, 3],
         help="Visual layout mode: 0=minimal, 1=medium, 2=full, 3=speed reading",
     )
+
+    parser.add_argument(
+        "--theme", metavar="NAME_OR_PATH", default=None,
+        help="UI theme: a built-in preset (default, black, white) or a .toml/.json file",
+    )
+    parser.add_argument(
+        "--list-themes", action="store_true",
+        help="List the built-in themes and exit",
+    )
+    parser.add_argument(
+        "--theme-strict", action="store_true",
+        help="Treat unknown theme tokens as fatal instead of warnings",
+    )
     
     if available_tts:
         # Add "none" option to available TTS choices
@@ -229,6 +242,45 @@ async def main():
 
     # Initialize console early for printing messages
     console = Console()
+
+    # ── Theme startup: CLI > LUE_THEME > config.toml > default ─────────────
+    cfg = config_loader.load_config(console=console)
+    config_loader.apply_config(cfg, allow_mode_override=(args.mode is None))
+    config.THEME_CLI = args.theme
+    config.THEME_STRICT = bool(args.theme_strict)
+
+    if args.list_themes:
+        for name in theme.list_themes():
+            console.print(name)
+        return
+
+    selected_theme = theme.resolve_theme_choice(
+        args.theme, os.environ.get("LUE_THEME"), cfg.ui.theme
+    )
+    for label, candidate in (
+        ("--theme", args.theme),
+        ("LUE_THEME", os.environ.get("LUE_THEME")),
+        ("[ui] theme", cfg.ui.theme),
+    ):
+        if candidate and not theme.theme_exists(candidate):
+            console.print(
+                f"[yellow]Warning: invalid theme from {label}: '{candidate}'; "
+                "using the default theme.[/yellow]"
+            )
+    config.THEME_NAME = selected_theme
+    try:
+        spec, warnings = theme.build_theme(selected_theme, strict=config.THEME_STRICT)
+        theme.apply_theme(spec)
+        for warning in warnings:
+            console.print(f"[yellow]Theme warning: {warning}[/yellow]")
+    except Exception as exc:
+        console.print(
+            f"[yellow]Warning: could not load theme '{selected_theme}': {exc}. "
+            "Using the default theme.[/yellow]"
+        )
+        fallback_spec, _ignored = theme.build_theme(theme.DEFAULT_THEME, strict=False)
+        theme.apply_theme(fallback_spec)
+        config.THEME_NAME = theme.DEFAULT_THEME
 
     # Validate --speed before doing anything else (spec-v3 §6.2): argparse
     # already coerces the value (and itself exits 2 on a non-numeric string);

@@ -1,0 +1,40 @@
+schema = "lue.theme.v1"
+extends = "default"
+
+[meta]
+name = "white"
+description = "Light theme with a golden highlighter for the current word/sentence"
+
+[colors]
+playing_status = "black"
+paused_status = "black"
+auto_scroll_enabled = "black"
+auto_scroll_disabled = "black"
+control_keys = "black"
+control_icons = "black"
+arrow_icons = "black"
+quit_icon = "black"
+separators = "black"
+panel_border = "black"
+panel_title = "black"
+progress_bar = "black"
+text_normal = "black"
+text_highlight = "grey46"
+text_highlight_underline = "underline grey39"
+text_highlight_reverse = "reverse"
+text_highlight_background = "black on gold3"   # golden highlighter (was "white on grey30")
+text_highlight_outline = "bold reverse"
+word_highlight = "black on gold1"
+word_highlight_standout = "black on gold1"      # golden highlighter (was "white on black")
+word_highlight_underline = "underline"
+word_highlight_reverse = "reverse"
+word_highlight_outline = "bold reverse"
+speed_reading_text = "bold black"
+selection_highlight = "on grey50"
+overlay_border = "black"
+overlay_title = "black"
+overlay_selection = "reverse black"
+
+[icons]
+
+[layout]

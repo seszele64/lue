@@ -354,11 +354,37 @@ PDF_FOOTNOTE_MARGIN = 0.1  # Bottom 10% of page considered footnote area
 # UI settings
 SMOOTH_SCROLLING_ENABLED = True  # Enable smooth scrolling for keyboard navigation
 UI_MODE = 2  # 0=minimal (text only), 1=medium (top bar only), 2=full (default), 3=speed reading
+UI_MODE_NAMES = ["minimal", "medium", "full", "speed"]
+
+
+def ui_mode_value(value):
+    """Resolve an int, numeric string or layout name into a 0..3 index."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if 0 <= value < len(UI_MODE_NAMES) else None
+    if isinstance(value, str):
+        key = value.strip().lower()
+        if key in UI_MODE_NAMES:
+            return UI_MODE_NAMES.index(key)
+        try:
+            index = int(key)
+        except ValueError:
+            return None
+        return index if 0 <= index < len(UI_MODE_NAMES) else None
+    return None
 
 # Highlighting settings
 SENTENCE_HIGHLIGHTING_ENABLED = True  # Enable sentence-level highlighting
 WORD_HIGHLIGHT_MODE = 1  # 0=off, 1=normal highlighting, 2=standout highlighting
+SENTENCE_HIGHLIGHT_STYLE = "underline magenta"
+WORD_HIGHLIGHT_STYLES = ("off", "bold", "background", "underline", "reverse", "outline")
 
 # Keyboard settings
 # Can be set to "default", "vim", or a path to a custom keyboard shortcuts JSON file
 CUSTOM_KEYBOARD_SHORTCUTS = "default"
+
+# Theme selection (CLI layer survives an in-place reload).
+THEME_CLI = None
+THEME_STRICT = False
+THEME_NAME = "default"

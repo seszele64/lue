@@ -99,4 +99,4 @@ markers = [
 ]
 
 [tool.setuptools.package-data]
-lue = ["py.typed", "guide.txt", "*.json"]
+lue = ["py.typed", "guide.txt", "*.json", "themes/*.toml"]
