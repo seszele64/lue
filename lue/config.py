@@ -495,6 +495,27 @@ SHOW_BUFFER_STATUS = os.environ.get("LUE_SHOW_BUFFER_STATUS", "").lower() in ("1
 PROGRESS_FILE_DIR = user_data_dir("lue")
 os.makedirs(PROGRESS_FILE_DIR, exist_ok=True)
 
+# Voice catalogue and selection persistence.
+# The catalogue is fetched from the active provider (Edge TTS today), cached
+# here and reused when the network is unavailable.  The selection file stores
+# the last voice chosen in the reader, per provider, so it survives restarts.
+VOICE_CACHE_FILE = os.path.join(PROGRESS_FILE_DIR, "voices.json")
+VOICE_PREF_FILE = os.path.join(PROGRESS_FILE_DIR, "voice_preferences.json")
+
+# How long a cached catalogue is considered fresh.  A stale catalogue is still
+# shown immediately (offline fallback) and refreshed in the background.
+_voice_ttl_raw = _env_float("LUE_VOICE_CACHE_TTL", float(24 * 60 * 60))
+VOICE_CACHE_TTL_SECONDS = (
+    _voice_ttl_raw if _voice_ttl_raw > 0 else float(24 * 60 * 60)
+)
+
+# Wall-clock budget for one catalogue request.  The fetch runs in the event
+# loop as a task, so a slow provider never blocks the UI.
+_voice_timeout_raw = _env_float("LUE_VOICE_CATALOGUE_TIMEOUT", 20.0)
+VOICE_CATALOGUE_TIMEOUT = (
+    max(_voice_timeout_raw, 5.0) if _voice_timeout_raw > 0 else 20.0
+)
+
 # General settings
 SHOW_ERRORS_ON_EXIT = True
 

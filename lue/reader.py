@@ -11,7 +11,7 @@ from rich.console import Console
 from rich.text import Text
 import platformdirs
 
-from . import config, content_parser, progress_manager, audio, ui, input_handler, audio_sink
+from . import config, content_parser, progress_manager, audio, ui, input_handler, audio_sink, voices
 from .tts.base import TTSBase
 from .timing_calculator import (
     TIMINGS_SOURCE_ESTIMATED,
@@ -110,6 +110,28 @@ class Lue:
         self.chapter_index_panel_width = 0
         self.chapter_index_panel_height = 0
 
+        # Voice picker overlay state.  The catalogue and the in-reader
+        # selection are persisted by :mod:`lue.voices`; this is only the
+        # overlay's transient view of it.
+        self.show_voice_menu = False
+        self.voice_list = []
+        self.voice_menu_selection_idx = 0
+        self.voice_menu_scroll_offset = 0
+        self.voice_menu_loading = False
+        self.voice_menu_error = None
+        self.voice_menu_resume = False
+        self.voice_fetch_task = None
+        self.voice_fetch_provider = None
+        self.voice_menu_panel_x = 0
+        self.voice_menu_panel_y = 0
+        self.voice_menu_panel_width = 0
+        self.voice_menu_panel_height = 0
+        # Rows actually painted by the last frame: ``(start, names)``.  A click
+        # is only accepted when it still maps to the same name, which discards
+        # clicks queued before a background refresh or a scroll changed the
+        # list under the cursor.
+        self.voice_menu_render_state = None
+
     # ── Playback facade delegates (spec-v3 §10) ─────────────────────────────
 
     @property
@@ -159,6 +181,7 @@ class Lue:
     def _initialize_tts(self, tts_model):
         """Initialize TTS-related state."""
         self.tts_model = tts_model
+        self.tts_provider_name = getattr(tts_model, "name", None)
         self.tts_voice = tts_model.voice if tts_model and tts_model.voice else config.TTS_VOICES.get(tts_model.name) if tts_model else None
         self._saved_word_highlight_mode = None  # Stores previous mode before auto-disable
 
@@ -245,6 +268,438 @@ class Lue:
         if sel >= offset + max_visible:
             offset = max(0, sel - max_visible + 1)
         self.chapter_index_scroll_offset = offset
+
+    # ── Voice picker ───────────────────────────────────────────────────────
+
+    def _voice_menu_metrics(self):
+        """Return ``(total, max_visible)`` for the voice overlay."""
+        total = len(getattr(self, "voice_list", None) or [])
+        _, height = ui.get_terminal_size()
+        panel_height = min(max(total, 1) + 4, height - 4)
+        return total, max(1, panel_height - 4)
+
+    def _update_voice_menu_scroll(self):
+        """Keep the voice scroll window aligned with the selection."""
+        total, max_visible = self._voice_menu_metrics()
+        offset = getattr(self, "voice_menu_scroll_offset", 0)
+        if offset > max(0, total - max_visible):
+            offset = max(0, total - max_visible)
+        if offset < 0:
+            offset = 0
+        sel = self.voice_menu_selection_idx
+        if sel < offset:
+            offset = sel
+        if sel >= offset + max_visible:
+            offset = max(0, sel - max_visible + 1)
+        self.voice_menu_scroll_offset = offset
+
+    def _reset_voice_selection(self, prefer_name=None):
+        """Point the selection at *prefer_name*, else the active voice.
+
+        A background refresh calls this with the name the user had highlighted
+        so the new list cannot silently move the cursor (and a following
+        ``Enter``) to a different voice.  The active provider voice is the
+        fallback when the highlighted name is no longer offered.
+        """
+        current = getattr(self.tts_model, "voice", None) or self.tts_voice
+        index = 0
+        entries = getattr(self, "voice_list", None) or []
+        for wanted in (prefer_name, current):
+            if not wanted:
+                continue
+            for i, entry in enumerate(entries):
+                if entry.get("name") == wanted:
+                    index = i
+                    break
+            else:
+                continue
+            break
+        self.voice_menu_selection_idx = index
+        self.voice_menu_scroll_offset = 0
+        self._update_voice_menu_scroll()
+
+    def _move_voice_selection(self, delta=None, edge=None):
+        """Move the voice selection; returns False when there is no list."""
+        total = len(getattr(self, "voice_list", None) or [])
+        if total <= 0:
+            return False
+        if edge == "start":
+            index = 0
+        elif edge == "end":
+            index = total - 1
+        else:
+            index = self.voice_menu_selection_idx + int(delta or 0)
+            if index < 0:
+                index = total - 1
+            elif index >= total:
+                index = 0
+        self.voice_menu_selection_idx = index
+        self._update_voice_menu_scroll()
+        return True
+
+    def _voice_menu_page_size(self):
+        """Rows moved by Page Up/Page Down in the voice overlay."""
+        return max(1, ui.get_terminal_size()[1] - 8)
+
+    def _set_voice(self, name):
+        """Apply a voice name to the live provider and its cache facade.
+
+        Providers read ``self.voice`` per request, so no re-initialisation is
+        needed.  The cache instance keys entries by voice, therefore its
+        ``voice`` attribute must follow the provider or a legacy-path lookup
+        could serve audio for the previous voice.
+        """
+        if not name:
+            return
+        if self.tts_model is not None:
+            self.tts_model.voice = name
+        self.tts_voice = name
+        cache = getattr(self, "tts_cache", None)
+        if cache is not None:
+            try:
+                cache.voice = name
+            except Exception:  # noqa: BLE001 - cache must not block the switch
+                logging.warning("Could not update TTS cache voice", exc_info=True)
+        # ``supports_word_timing`` can be voice-dependent (Google Cloud's
+        # Standard/WaveNet/Neural2/News vs. Chirp and Studio), so re-evaluate the
+        # estimated-highlight gate instead of leaving the start-up result stale.
+        # Resolve it defensively: lightweight reader stand-ins borrow this
+        # method without carrying the whole gate state (see test_voice_picker).
+        gate = getattr(self, "_apply_word_highlight_gate", None)
+        if callable(gate):
+            gate()
+
+    async def _cancel_voice_pending_tasks(self):
+        """Cancel restart/pause work that would otherwise race the picker.
+
+        Both tasks drive the same audio pipeline as the picker's pause/resume.
+        This helper runs from inside :meth:`_voice_audio_guard`, i.e. while
+        both ``pause_toggle_lock`` and ``audio_restart_lock`` are held, so a
+        task still queued for either lock is cancelled before it can touch the
+        pipeline, and a task that already ran its critical section is done.
+        That ordering does *not* make a straggler harmless: ``audio`` teardown
+        swallows ``CancelledError`` in a few places, so a task can keep running
+        (without the lock) after ``cancel()``.
+
+        The wait is therefore bounded and non-cancelling on purpose.  A plain
+        ``await task`` could hold both locks (blocking pause, navigation and
+        the picker itself) for as long as that teardown takes.  Giving up
+        after the bounded grace period keeps the lock hold time predictable,
+        and the picker's own pause state already prevents a straggler from
+        starting playback.  A task that is still alive at that point keeps its
+        ``pending_restart_task`` handle: dropping it would leave an untracked
+        task mutating the pipeline where shutdown and the next restart can no
+        longer cancel it.  The handle is cleared only once the task has
+        actually finished.
+        """
+        current = asyncio.current_task()
+        for attr in ("pending_restart_task", "current_pause_toggle_task"):
+            task = getattr(self, attr, None)
+            if task is not None and task is not current and not task.done():
+                task.cancel()
+                done, _pending = await asyncio.wait(
+                    {task}, timeout=config.TASK_CANCEL_TIMEOUT_S
+                )
+                if task in done:
+                    # Retrieve the outcome so asyncio does not log a spurious
+                    # "Task exception was never retrieved" during teardown.
+                    if not task.cancelled():
+                        try:
+                            task.exception()
+                        except BaseException:  # noqa: BLE001 - cleanup only
+                            pass
+                else:
+                    logging.warning(
+                        "Voice picker: %s ignored cancellation for %.1fs; "
+                        "leaving it tracked",
+                        attr,
+                        config.TASK_CANCEL_TIMEOUT_S,
+                    )
+            if attr == "pending_restart_task":
+                # Keep the handle while the task is still alive: dropping it
+                # would leave an untracked task mutating the pipeline that
+                # shutdown and the next restart can no longer cancel.
+                if task is None or task.done() or task is current:
+                    setattr(self, attr, None)
+
+    @contextlib.asynccontextmanager
+    async def _voice_audio_guard(self):
+        """Serialize picker audio work with pause/navigation restarts.
+
+        The same locks are taken in the same order as ``_handle_pause_toggle``
+        (``pause_toggle_lock`` then ``audio_restart_lock``), so there is no
+        lock-order inversion.  The guard is only ever entered from the command
+        loop task, never from the tasks it cancels, so awaiting them cannot
+        deadlock.
+        """
+        async with self.pause_toggle_lock:
+            async with self.audio_restart_lock:
+                await self._cancel_voice_pending_tasks()
+                yield
+
+    def _start_voice_fetch(self, provider):
+        """Start one background catalogue refresh (never block the UI).
+
+        A refresh already running for the same provider is reused, so holding
+        the picker open (or reopening it while the request is still in flight)
+        cannot fan out duplicate network calls.  A refresh for a *different*
+        provider is cancelled first: its late result belongs to a catalogue the
+        overlay no longer shows and must not touch the current list.
+        """
+        task = getattr(self, "voice_fetch_task", None)
+        same_provider = getattr(self, "voice_fetch_provider", None) == provider
+        if task is not None and not task.done():
+            if same_provider:
+                return
+            task.cancel()
+        self.voice_fetch_provider = provider
+        self.voice_fetch_task = asyncio.create_task(
+            self._refresh_voice_catalogue(provider)
+        )
+
+    async def _refresh_voice_catalogue(self, provider):
+        """Fetch *provider*'s voices and update the overlay/cache.
+
+        Cache persistence is attempted even if the overlay was closed while
+        the request was in flight, so the next open is instant.  A failed
+        fetch keeps a previously cached list visible (offline fallback).
+        """
+        task = asyncio.current_task()
+        fresh = None
+        error = None
+        try:
+            fresh = await voices.fetch_catalogue(provider)
+        except voices.UnsupportedVoiceCatalogue as exc:
+            error = str(exc)
+        except voices.VoiceCatalogueError as exc:
+            error = str(exc)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - surface, never crash the loop
+            error = f"Could not load the voice list: {exc}"
+
+        # A newer refresh (or shutdown) owns the overlay state now; a
+        # superseded task must not repaint, overwrite the list, or write a
+        # cache entry that may be older than the newer task's result.
+        if getattr(self, "voice_fetch_task", None) is not task:
+            return
+
+        if fresh:
+            try:
+                voices.save_catalogue(provider, fresh)
+            except OSError as exc:
+                logging.warning("Could not save voice catalogue: %s", exc)
+
+        # A provider switch or a book switch may have happened while waiting;
+        # never write another provider's list into the open overlay.
+        if provider != getattr(self, "tts_provider_name", None):
+            self.voice_menu_loading = False
+            return
+
+        if fresh:
+            # Keep the row the user was looking at.  The refreshed catalogue
+            # is re-sorted (and may add/remove names), so index alone is not
+            # stable: without this, a refresh would silently move the cursor
+            # and the next Enter would pick a different voice.
+            previous = getattr(self, "voice_list", None) or []
+            highlighted = None
+            index = getattr(self, "voice_menu_selection_idx", 0)
+            if 0 <= index < len(previous):
+                highlighted = str(previous[index].get("name") or "").strip() or None
+            self.voice_list = fresh
+            self.voice_menu_error = None
+            self._reset_voice_selection(prefer_name=highlighted)
+        elif error:
+            if getattr(self, "voice_list", None):
+                self.voice_menu_error = f"{error} Showing cached voices."
+            else:
+                self.voice_menu_error = error
+
+        self.voice_menu_loading = False
+        if getattr(self, "show_voice_menu", False):
+            asyncio.create_task(ui.display_ui(self))
+
+    async def _open_voice_menu(self):
+        """Open the picker, loading cache immediately and refreshing async."""
+        self.show_voice_menu = True
+        self.show_recent_menu = False
+        self.show_chapter_index = False
+        self.voice_menu_resume = False
+        self.voice_menu_error = None
+        self.voice_menu_loading = False
+        self.voice_list = []
+        self.voice_menu_render_state = None
+
+        provider = getattr(self, "tts_provider_name", None)
+        if not self.tts_model or not provider:
+            self.voice_menu_error = (
+                "TTS is disabled, so there is no voice to select."
+            )
+            asyncio.create_task(ui.display_ui(self))
+            return
+
+        cached, fetched_at = voices.load_cached_catalogue(provider)
+        self.voice_list = cached
+        stale = voices.catalogue_is_stale(fetched_at)
+
+        if not voices.supports_catalogue(provider):
+            self.voice_menu_loading = False
+            self.voice_menu_error = (
+                f"No live voice list is available for '{provider}'. "
+                "Use --voice to choose a name."
+            )
+        elif not cached or stale:
+            self.voice_menu_loading = True
+            self._start_voice_fetch(provider)
+
+        self._reset_voice_selection()
+
+        # Pause like the other overlays, but remember whether playback was
+        # active so cancelling or picking a voice can restore it.  The resume
+        # snapshot is preserved for a cancel; a changed voice deliberately
+        # drops it so the current sentence starts cleanly in the new voice.
+        #
+        # ``is_paused`` is set *before* the locks so a restart already inside
+        # its debounce does not start a new generation behind the overlay.
+        # The snapshot itself is taken here, while the clock still has an
+        # audible segment, but it is applied *under* the locks: an in-flight
+        # restart tears the pipeline down with ``preserve_resume=False`` (its
+        # teardown clears ``_resume``) while this task waits for the locks, so
+        # writing the snapshot early would lose the pause position and a
+        # cancelling close would restart the current sentence instead of
+        # resuming mid-sentence.
+        if not self.is_paused:
+            self.voice_menu_resume = True
+            snapshot = self._snapshot_resume_position()
+            self.is_paused = True
+            self._save_extended_progress()
+            async with self._voice_audio_guard():
+                # Only restore the snapshot when it still describes the position
+                # playback is at.  A pending *navigation* restart moves the
+                # reader position before this task reaches the lock while the
+                # old generation's clock (and thus the snapshot) still points at
+                # the sentence that was audible before the jump; resuming there
+                # would undo the navigation, so the reader position wins.  A
+                # crash/restart that does not move the position keeps the
+                # mid-sentence snapshot.
+                restore = snapshot is not None and snapshot[0] == (
+                    self.chapter_idx, self.paragraph_idx, self.sentence_idx
+                )
+                await audio.stop_and_clear_audio(self, preserve_resume=True)
+                # Hand the snapshot to resume only after the teardown: a
+                # restart that ignored cancellation can still finish its own
+                # ``preserve_resume=False`` teardown while we wait for it to
+                # die, and this write is the last word on the pause position.
+                if restore:
+                    self._resume = snapshot
+
+        asyncio.create_task(ui.display_ui(self))
+
+    async def _resume_after_voice_menu(self):
+        """Resume playback if the voice menu was opened while playing.
+
+        Callers hold :meth:`_voice_audio_guard`, so this helper never takes the
+        locks itself (that would deadlock) and never cancels work behind the
+        caller's back.
+        """
+        should_resume = self.voice_menu_resume
+        self.voice_menu_resume = False
+        if should_resume and self.tts_model and self.running:
+            self.is_paused = False
+            self._save_extended_progress()
+            await audio.play_from_current_position(self)
+        else:
+            self._save_extended_progress()
+
+    async def _close_voice_menu(self):
+        """Close the picker, restoring playback when it was active before."""
+        self.show_voice_menu = False
+        self.voice_menu_render_state = None
+        async with self._voice_audio_guard():
+            await self._resume_after_voice_menu()
+        asyncio.create_task(ui.display_ui(self))
+
+    async def _apply_voice_selection(self):
+        """Apply the highlighted voice, persist it, and restart playback."""
+        if not (0 <= self.voice_menu_selection_idx < len(self.voice_list)):
+            return
+        entry = self.voice_list[self.voice_menu_selection_idx]
+        name = str(entry.get("name") or "").strip()
+        if not name:
+            return
+
+        provider = getattr(self, "tts_provider_name", None)
+        current = getattr(self.tts_model, "voice", None) or self.tts_voice
+        same_voice = name == current
+
+        self.show_voice_menu = False
+        self.voice_menu_render_state = None
+        try:
+            voices.save_selected_voice(provider, name)
+        except OSError as exc:
+            logging.warning("Could not save the selected voice: %s", exc)
+
+        # Stop, switch and resume under one lock: a pause toggle or pending
+        # navigation restart must not start the old voice between the stop and
+        # the new generation.
+        async with self._voice_audio_guard():
+            if not same_voice:
+                # Stop before switching so no in-flight request can finish with
+                # the old voice, and drop the mid-sentence snapshot: the new
+                # voice starts at the beginning of the current sentence.
+                self._resume = None
+                self._sink_seg = None
+                await audio.stop_and_clear_audio(self)
+                self._set_voice(name)
+
+            await self._resume_after_voice_menu()
+        asyncio.create_task(ui.display_ui(self))
+
+    def _voice_click_row(self, y):
+        """Return the visible row index for terminal row *y*, or ``None``.
+
+        The snapshot is the last painted ``(start, names)`` window.  A click is
+        stale when the scroll offset moved or the catalogue changed since that
+        frame, and must be ignored rather than applied to whatever row happens
+        to be there now.
+        """
+        state = getattr(self, "voice_menu_render_state", None)
+        if not state:
+            return None
+        start, names = state
+        panel_y = self.voice_menu_panel_y
+        row = y - panel_y - 3  # 1-based -> 0-based, minus border + padding
+        if not (0 <= row < len(names)):
+            return None
+        if start != getattr(self, "voice_menu_scroll_offset", 0):
+            return None
+        return row
+
+    async def _handle_voice_click(self, x, y):
+        """Select a voice row from a mouse click (1-based terminal coords)."""
+        if not getattr(self, "show_voice_menu", False):
+            return
+        panel_x = self.voice_menu_panel_x
+        panel_y = self.voice_menu_panel_y
+        panel_w = self.voice_menu_panel_width
+        panel_h = self.voice_menu_panel_height
+        if not (panel_x + 1 <= x <= panel_x + panel_w
+                and panel_y + 1 <= y <= panel_y + panel_h):
+            return
+        row = self._voice_click_row(y)
+        if row is None:
+            return
+        start, names = self.voice_menu_render_state
+        index = start + row
+        if not (0 <= index < len(self.voice_list)):
+            return
+        # The name painted on that row must still be the name at that index,
+        # otherwise the catalogue was refreshed between paint and click.
+        if str(self.voice_list[index].get("name") or "") != names[row]:
+            return
+        self.voice_menu_selection_idx = index
+        self._update_voice_menu_scroll()
+        await self._apply_voice_selection()
 
     def _get_first_valid_paragraph_in_chapter(self, chapter_idx):
         """Return the first non-formatting paragraph index in a chapter."""
@@ -1809,6 +2264,7 @@ class Lue:
         tasks_to_cancel = [
             self.smooth_scroll_task, self.ui_update_task, self.word_update_task,
             self.pending_restart_task, self.current_pause_toggle_task,
+            self.voice_fetch_task,
         ]
         for task in tasks_to_cancel:
             if task and not task.done():
@@ -1920,6 +2376,8 @@ class Lue:
                 self.show_recent_menu = not self.show_recent_menu
                 if self.show_recent_menu:
                     self.show_chapter_index = False
+                    self.show_voice_menu = False
+                    self.voice_menu_resume = False
                     self.recent_books_list = progress_manager.get_recent_books()
                     self.recent_menu_selection_idx = 0
                     # Pause TTS when menu opens
@@ -1937,6 +2395,8 @@ class Lue:
                 self.show_chapter_index = not self.show_chapter_index
                 if self.show_chapter_index:
                     self.show_recent_menu = False
+                    self.show_voice_menu = False
+                    self.voice_menu_resume = False
                     self.chapter_index_selection_idx = self.chapter_idx
                     self._update_chapter_index_scroll()
                     if not self.is_paused:
@@ -1945,6 +2405,49 @@ class Lue:
                         await audio.stop_and_clear_audio(self)
                 asyncio.create_task(ui.display_ui(self))
                 continue
+
+            if cmd == 'toggle_voice_menu':
+                if self.show_voice_menu:
+                    await self._close_voice_menu()
+                else:
+                    await self._open_voice_menu()
+                continue
+
+            if self.show_voice_menu:
+                if cmd in ['scroll_page_up', 'scroll_page_down']:
+                    step = self._voice_menu_page_size()
+                    self._move_voice_selection(-step if cmd == 'scroll_page_up' else step)
+                    asyncio.create_task(ui.display_ui(self))
+                    continue
+                if cmd in ['move_to_beginning']:
+                    self._move_voice_selection(edge="start")
+                    asyncio.create_task(ui.display_ui(self))
+                    continue
+                if cmd in ['move_to_end']:
+                    self._move_voice_selection(edge="end")
+                    asyncio.create_task(ui.display_ui(self))
+                    continue
+                if cmd in ['prev_sentence', 'prev_paragraph', 'prev_chapter',
+                           'scroll_up', 'wheel_scroll_up']:
+                    self._move_voice_selection(-1)
+                    asyncio.create_task(ui.display_ui(self))
+                    continue
+                if cmd in ['next_sentence', 'next_paragraph', 'next_chapter',
+                           'scroll_down', 'wheel_scroll_down']:
+                    self._move_voice_selection(1)
+                    asyncio.create_task(ui.display_ui(self))
+                    continue
+                if cmd == 'select_menu_item':
+                    await self._apply_voice_selection()
+                    continue
+                if cmd == 'quit':
+                    pass
+                elif cmd == '_resize':
+                    pass
+                elif isinstance(cmd, tuple):
+                    pass
+                else:
+                    continue
 
             if self.show_chapter_index:
                 if cmd in ['prev_sentence', 'prev_paragraph', 'scroll_up', 'scroll_page_up', 'wheel_scroll_up', 'move_to_beginning']:
@@ -2081,6 +2584,8 @@ class Lue:
                         self.auto_scroll_enabled = False
                         self._save_extended_progress(sync_audio_position=True)
                         self.pending_restart_task = asyncio.create_task(self._restart_audio_after_navigation())
+                elif command_name == 'voice_click':
+                    await self._handle_voice_click(*data)
                 elif command_name == 'chapter_click':
                     x, y = data
                     panel_x = self.chapter_index_panel_x

@@ -17,7 +17,7 @@ except ImportError:
     from importlib_resources import files
 from rich.console import Console
 from .reader import Lue
-from . import config, progress_manager, input_handler
+from . import config, progress_manager, input_handler, voices
 from .tts_manager import TTSManager, get_default_tts_model_name
 
 def get_keyboard_shortcuts_file(keys_arg):
@@ -352,7 +352,22 @@ async def main():
     
     tts_instance = None
     if available_tts and hasattr(args, 'tts') and args.tts and args.tts != "none":
-        voice = args.voice if hasattr(args, 'voice') else None
+        # Voice precedence (highest first), centralised in lue.voices:
+        #   1. an explicit --voice from this invocation,
+        #   2. the voice last picked in the reader for this provider,
+        #   3. the provider's own configured default.
+        # Resolution happens before construction so the provider's
+        # ``__init__`` default (config.TTS_VOICES) is only used when nothing
+        # else applies.  A corrupt/missing preference file reads as "none".
+        explicit_voice = args.voice if hasattr(args, 'voice') else None
+        voice = voices.resolve_startup_voice(args.tts, explicit_voice)
+        if voice:
+            logging.info(
+                "Voice for %s: %s (%s)",
+                args.tts,
+                voice,
+                "explicit" if (explicit_voice or "").strip() else "saved selection",
+            )
         lang = args.lang if hasattr(args, 'lang') else None
         tts_instance = tts_manager.create_model(args.tts, console, voice=voice, lang=lang)
 

@@ -19,7 +19,8 @@
     "decrease_speed": ",",
     "increase_speed": ".",
     "toggle_sentence_highlight": "s",
-    "toggle_word_highlight": "w"
+    "toggle_word_highlight": "w",
+    "select_voice": "V"
   },
   "display_controls": {
     "toggle_auto_scroll": "a",
