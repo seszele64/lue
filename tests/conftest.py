@@ -53,6 +53,13 @@ os.environ.update(
         "LUE_NANOGPT_TTS_TIMEOUT": "5",
         "LUE_NANOGPT_TTS_MAX_RETRIES": "0",
         "LUE_NANOGPT_TTS_RETRY_BASE_DELAY": "0.1",
+        # Helperbird uses the same 5.0s timeout floor and a fixed voice/speed
+        # default so tests do not depend on the host environment.
+        "HELPERBIRD_TTS_VOICE": "en-US-AriaNeural",
+        "HELPERBIRD_TTS_TIMEOUT": "5",
+        "LUE_HELPERBIRD_TTS_SPEED": "50",
+        "LUE_HELPERBIRD_TTS_MAX_RETRIES": "0",
+        "LUE_HELPERBIRD_TTS_RETRY_BASE_DELAY": "0.1",
         # Google: no accidental network hangs/retries, and timepoints stay off
         # unless a test opts in (the default Chirp 3 voice cannot mark anyway).
         "LUE_GOOGLE_TTS_TIMEOUT": "10",
@@ -74,6 +81,7 @@ os.environ.update(
         "OPENAI_API_KEY": "",
         "NANOGPT_API_KEY": "",
         "SPEECHIFY_API_KEY": "",
+        "HELPERBIRD_API_KEY": "",
     }
 )
 

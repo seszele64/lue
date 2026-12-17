@@ -1140,3 +1140,160 @@ offsets each chunk by the measured duration of the preceding segment.
   overlay names the variable to set; a previously cached list, if any, stays
   selectable.
 
+***
+
+### Helperbird TTS (legacy `tts2.harhara.eu` proxy)
+
+Helperbird TTS talks to the legacy Helperbird speech proxy
+(`https://tts2.harhara.eu/tts`) with a plain `GET` request. It requires a
+Helperbird API key and an internet connection, and it is a drop-in for the
+[MultiTTS](https://github.com/bhikande/MultiTTS) template of the same endpoint,
+so existing MultiTTS voice names and speed values keep working.
+
+```text
+GET https://tts2.harhara.eu/tts?voice=en-US-AriaNeural&text=Hello&speed=50
+```
+
+#### Setup
+
+1. Set your API key: `export HELPERBIRD_API_KEY='your-key'`
+2. Install the dependency: `pip install lue[helperbird]` (or `pip install httpx`)
+3. Use with: `lue book.epub --tts helperbird`
+
+The synthesis request sends the key in the `X-API-Key` header. If a
+deployment rejects custom headers, Lue automatically retries the **synthesis**
+call once with the MultiTTS-style `&key=KEY` query parameter and remembers
+that choice for the rest of the session.
+
+The **voice catalogue** (`GET /v1/voices`) is deliberately header-only: the
+relay authenticates that route exclusively through `X-API-Key` and ignores the
+`?key=` parameter, so there is no fallback. Lue never puts the credential in a
+URL for this call — a key in a URL can leak into proxy logs, shell history and
+error reports. If the relay rejects the header, the picker reports the
+authentication failure (naming `HELPERBIRD_API_KEY`) instead of retrying.
+
+#### Available Voices
+
+Press `V` in the reader to browse the relay's **live** catalogue
+(`GET /v1/voices`, cached in `voices.json`). The relay forwards Azure's voice
+objects, so the list reflects exactly what the proxy exposes; Lue displays the
+locale, gender and Azure locale label for each entry. Without
+`HELPERBIRD_API_KEY` the overlay names the variable to set; a previously
+cached list, if any, stays selectable.
+
+Voices are Microsoft Edge voice names (`en-US-AriaNeural`,
+`en-GB-SoniaNeural`, `de-DE-KatjaNeural`, …) — the same list documented in the
+[Edge Voices](#edge-voices) section. The proxy decides which ones it exposes.
+
+| Voice | Word timings | Notes |
+| :--- | :--- | :--- |
+| **en-US-AriaNeural** | ✅ Yes | Default voice; recommended for word-level highlighting |
+| **en-US-Ava:DragonHDOmniLatestNeural** | ✅ Yes | DragonHD Omni; expressive voice, still returns word boundaries |
+| **en-US-Juno:DragonHDLatestNeural** | ❌ No | DragonHD base; audio only, highlighting is estimated (see below) |
+| *any Edge voice name* | Varies | Pass with `--voice`, e.g. `lue book.epub --tts helperbird --voice en-GB-SoniaNeural` |
+
+Timing support is a property of the **voice**, not of the endpoint. Standard
+`*Neural` voices and the DragonHD **Omni** voices report real word boundaries;
+the DragonHD **base** models (for example `en-US-Juno:DragonHDLatestNeural`)
+have no word-boundary event stream, so the server answers with an empty `words`
+list. This matches Microsoft's documentation, which lists word boundaries for
+DragonHD Omni and not for DragonHD base.
+
+> **Recommendation:** choose `en-US-AriaNeural` or an
+> `*:DragonHDOmniLatestNeural` voice when the highlight should follow the speech
+> word by word. DragonHD base voices such as
+> `en-US-Juno:DragonHDLatestNeural` are best treated as **audio-only**: playback
+> is unaffected, but highlighting becomes an estimate.
+>
+> The estimated word highlight is shown by default (approximate, see the
+> README section "Word Highlighting Without Native Timings"). Set
+> `LUE_ESTIMATED_WORD_HIGHLIGHT=0` to use sentence-level highlighting for these
+> voices. The same estimate applies per sentence when a timing-capable voice
+> answers a chunk without word boundaries.
+
+#### Word-level highlighting (opt-in timings)
+
+The proxy exposes per-word timings behind an opt-in flag. Adding
+`timings=true` switches the route from raw `audio/mpeg` to a JSON envelope
+that carries the audio **and** the word boundaries in a single request:
+
+```json
+{
+  "audio_base64": "SUQz...",
+  "mime": "audio/mpeg",
+  "words": [{"word": "Hello", "start_ms": 0, "end_ms": 320}],
+  "timings_available": true
+}
+```
+
+Lue requests this form only when it needs timings (the reader's word-level
+highlight path, `generate_audio_with_timing`), so plain playback keeps the
+smaller legacy response. One request per chunk produces both artefacts — the
+audio is never fetched twice for the same sentence.
+
+A voice without word boundaries (DragonHD base, e.g.
+`en-US-Juno:DragonHDLatestNeural`) answers the very same request with the audio
+but no words:
+
+```json
+{
+  "audio_base64": "SUQz...",
+  "mime": "audio/mpeg",
+  "words": [],
+  "timings_available": false
+}
+```
+
+That is not an error. Lue keeps the audio and spreads the sentence's words
+evenly across the measured audio duration (about **0.3 s per word** at the
+default speed), so the highlight still advances — just not on the real
+boundary. The sentence reads correctly; only the highlight precision changes.
+
+- `timings_available: false` with `words: []` is the server's REST fallback.
+  The audio is still used; highlighting degrades to evenly spread timings.
+- The flag is never trusted over the payload: `words` is decoded first, so an
+  envelope that says `timings_available: false` while still carrying decodable
+  words keeps its real boundaries (logged once per voice with the reason
+  `flag_false_but_words_present`). A `200` is the final answer for the chunk —
+  no second request is billed to "fix" the flag.
+- A voice's boundary capability does not change between chunks, so the
+  `timings_available: false` warning is emitted **once per voice** per session
+  and later chunks log the same detail at DEBUG.
+- The JSON route `POST /v1/tts` (body `{"text", "voice", "timings": true}`) is
+  a fallback only, used when the legacy GET rejects the flag.
+- Chunked input keeps its timeline: later chunks' word timings are offset by
+  the preceding audio duration, and server offsets are used verbatim (a
+  backend seam shift such as `-80ms` is preserved, with negatives clamped to
+  zero).
+
+#### Configuration
+
+| Environment variable | Default | Description |
+| :--- | :--- | :--- |
+| `HELPERBIRD_API_KEY` | *(required)* | Helperbird API key |
+| `HELPERBIRD_BASE_URL` | `https://tts2.harhara.eu` | API base URL (a trailing `/tts` is tolerated) |
+| `HELPERBIRD_TTS_VOICE` | `en-US-AriaNeural` | Default voice; `--voice` overrides it |
+| `LUE_HELPERBIRD_TTS_SPEED` | `50` | The endpoint's own speed slider, **0-100** (see below) |
+| `HELPERBIRD_TTS_TIMEOUT` | `30` | Per-request timeout (seconds, 5s floor) |
+| `LUE_HELPERBIRD_TTS_MAX_RETRIES` | `3` | Max retries for transient failures |
+| `LUE_HELPERBIRD_TTS_RETRY_BASE_DELAY` | `1.0` | Base backoff delay (seconds) |
+
+> **`--speed` does not change the synthesis speed here.** Lue's `--speed` is
+> applied at playback time with an ffmpeg `atempo` filter, so it never reaches
+> the provider. The server-side speed is `LUE_HELPERBIRD_TTS_SPEED` (default
+> `50`, the neutral value used by the MultiTTS template).
+
+#### Limitations
+
+- **Timings are opt-in, and per-voice**: word-level highlighting uses the
+  `timings=true` JSON response. A deployment that ignores the flag (or answers
+  `timings_available: false`) still returns usable audio, but highlighting
+  degrades to evenly spread timings. Voices without word boundaries — DragonHD
+  base, e.g. `en-US-Juno:DragonHDLatestNeural` — always take this path; use
+  `en-US-AriaNeural` or a `*:DragonHDOmniLatestNeural` voice for true
+  word-level highlighting.
+- **Internet required**: Audio generation requires an active internet connection.
+- **Text travels in the URL**: Lue chunks longer input (800 characters by default) so the request line stays within common proxy limits, then concatenates the MP3 segments.
+- **Strict audio validation**: a `200` response that is not MP3/MP4 audio (for example an HTML error page) is rejected instead of being written as a playable file.
+- **Unofficial endpoint**: the proxy is not operated by Lue; availability, voice list and pricing are outside Lue's control.
+
