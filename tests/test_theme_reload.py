@@ -16,7 +16,11 @@ from pathlib import Path
 
 import pytest
 
-from tests.theme_test_support import SCRUB_SNIPPET, scrub_editable_lue_finders
+from tests.theme_test_support import (
+    SCRUB_SNIPPET,
+    restore_theme_globals,  # noqa: F401 - autouse fixture for this module
+    scrub_editable_lue_finders,
+)
 
 REPO = Path(__file__).resolve().parents[1]
 LAYOUTS = ("keys_default.json", "keys_vim.json")

@@ -24,6 +24,7 @@ import pytest
 from tests.theme_test_support import (
     SCRUB_SNIPPET,
     raises_error_named,
+    restore_theme_globals,  # noqa: F401 - autouse fixture for this module
     scrub_editable_lue_finders,
 )
 
