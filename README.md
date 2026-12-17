@@ -199,6 +199,53 @@ lue -m 3 path/to/your/book.epub
 
 ```
 
+### Word Highlighting Without Native Timings
+
+Some TTS providers (OpenAI, NanoGPT, gTTS, CapCut) and some voices (for
+example Helperbird's DragonHD base voices and Google Cloud's default Chirp 3
+HD voice) do not return real word boundaries. Lue builds an evenly spread
+estimate (about 0.3 s per word) from the measured clip and shows it as
+word-level highlighting **by default**, so the reader does not silently fall
+back to sentence highlighting when a provider cannot report boundaries. The
+same estimate covers a single sentence that a timing-capable provider answers
+without word boundaries (for example an empty `words` list).
+
+The highlight is **approximate**: it can run ahead of or behind the spoken
+word, especially around pauses, numbers or unusually long words. Lue prints a
+note while an estimating voice is active (at startup, or after you choose
+another voice in the picker). Real word boundaries from a provider are always
+used as-is; they are never replaced by the estimate.
+
+If you prefer sentence-level highlighting for estimating voices, opt out:
+
+```bash
+LUE_ESTIMATED_WORD_HIGHLIGHT=0 lue path/to/your/book.epub
+```
+
+Pressing `w` cycles word highlighting (off / normal / standout) and is live for
+estimating voices by default. With the opt-out set, `w` still records your
+preference and it takes effect as soon as a timing-capable voice is selected;
+a message explains why the live highlight did not change.
+
+### Trimming Trailing Silence
+
+`--trim-silence` removes a long silent tail from each sentence. It only ever
+deletes the *suffix*: leading silence and internal pauses are kept because they
+are part of the source/output time map used by word highlighting and
+pause/resume.
+
+> **Latency trade-off (user-visible):** the suffix-only trim is implemented
+> with ffmpeg's `areverse`, so the **entire sentence clip is buffered before a
+> single sample is written**. Trimmed playback is **not streamed**: expect a
+> longer wait before the first audio and possible short gaps between sentences,
+> especially on slow hardware or with long sentences. Leave the flag off for
+> the lowest-latency, gapless playback.
+
+Word highlighting stays aligned when trimming is on: the timing schedule is
+rescaled only when it was estimated (providers without native word timings)
+and only by the amount the clip was shortened, so the last word still arrives
+at the audible end. Native provider timings are never rescaled.
+
 ### Keyboard Controls (Default)
 
 <div align="center">

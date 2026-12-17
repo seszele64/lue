@@ -526,9 +526,15 @@ class TestTimingPath:
         info = await tts.generate_audio_with_timing("Hello world", out)
 
         assert tts.client.post.await_count == 1
+        # ``duration_source``/``timings_source`` are additive provenance (see
+        # ``timing_calculator.process_tts_timing_data``); the four historical
+        # keys must still be present.
         assert sorted(info.keys()) == [
-            "speech_duration", "total_duration", "word_mapping", "word_timings",
+            "duration_source", "speech_duration", "timings_source",
+            "total_duration", "word_mapping", "word_timings",
         ]
+        assert info["duration_source"] == "provided"
+        assert info["timings_source"] == "engine"
         assert info["word_timings"][0][0] == "Hello"
         assert info["total_duration"] > 0
 

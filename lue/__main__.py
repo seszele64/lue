@@ -180,8 +180,12 @@ async def main():
         "--trim-silence",
         action="store_true",
         help=(
-            "Conservatively trim leading/trailing silence during decode "
-            "(persistent sink only; no effect with --legacy-audio)"
+            "Trim trailing silence only (leading silence and internal pauses "
+            "are preserved so highlighting and resume stay aligned). Uses "
+            "areverse, so ffmpeg buffers the whole sentence clip before any "
+            "audio is written: expect a longer wait before the first audio "
+            "and possible gaps between sentences; trimmed audio is NOT "
+            "streamed. Persistent sink only; no effect with --legacy-audio"
         ),
     )
     

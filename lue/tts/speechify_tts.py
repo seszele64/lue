@@ -40,12 +40,13 @@ import logging
 import os
 import random
 import re
-import string
 
 from rich.console import Console
 
 from .base import TTSBase
 from .. import config
+from ..content_parser import is_speakable_for_tts
+from ..timing_calculator import _strip_word_edges
 
 
 class SpeechifyAPIError(Exception):
@@ -384,14 +385,20 @@ class SpeechifyTTS(TTSBase):
     def _source_words_with_offsets(text: str) -> list[tuple[str, int, int]]:
         """Tokenise ``text`` exactly like lue's timing calculator, keeping spans.
 
-        Mirrors ``timing_calculator._get_highlightable_words`` (split on
-        whitespace, drop tokens with no ASCII alphanumeric, strip leading and
-        trailing punctuation) but also returns each word's ``[start, end)``
-        character span so timings can be anchored to the source rather than to
-        Speechify's own segmentation.
+        Uses the timing calculator's own filter and edge stripping
+        (:func:`content_parser.is_speakable_for_tts` and
+        :func:`timing_calculator._strip_word_edges`), so the anchored word
+        list is identical to the ``original_words`` that
+        ``create_word_mapping`` receives -- including non-ASCII words such as
+        ``"שלום"``, which the reader counts too. Each word's ``[start, end)``
+        character span is returned as well, so timings can be anchored to the
+        source rather than to Speechify's own segmentation.
 
-        Matching the tokenizer exactly is what makes the resulting list line up
-        1:1 with ``reader.current_sentence_words``.
+        Args:
+            text: the text that was sent to the engine
+
+        Returns:
+            ``(word, start, end)`` per highlightable word, in order.
         """
         words: list[tuple[str, int, int]] = []
         pos = 0
@@ -401,12 +408,12 @@ class SpeechifyTTS(TTSBase):
                 start = pos  # defensive: tokens come from text.split()
             pos = start + len(token)
 
-            if not re.search(r"[a-zA-Z0-9]", token):
+            if not is_speakable_for_tts(token):
                 continue
-            core = token.strip(string.punctuation)
+            core = _strip_word_edges(token)
             if not core:
                 continue
-            lead = len(token) - len(token.lstrip(string.punctuation))
+            lead = token.find(core)
             words.append((core, start + lead, start + lead + len(core)))
         return words
 

@@ -8,6 +8,7 @@ from docx import Document
 from striprtf.striprtf import rtf_to_text
 import subprocess
 import string
+import unicodedata
 from rich.console import Console
 from typing import List, Tuple
 from pathlib import Path
@@ -16,21 +17,27 @@ from html import unescape
 from urllib.parse import unquote
 
 
+# Common English abbreviations that may be followed by a period without ending
+# the sentence. Single source of truth: ``split_into_sentences`` protects their
+# periods here, and ``audio.py`` / ``lookahead_buffer.py`` use the same pattern
+# to recognise abbreviation-only "sentences" for fragment merging.
+ABBREVIATIONS = (
+    "Mr", "Mrs", "Ms", "Dr", "Prof", "Rev", "Hon", "Jr", "Sr",
+    "Cpl", "Sgt", "Gen", "Col", "Capt", "Lt", "Pvt",
+    "vs", "viz", "etc", "eg", "ie",
+    "Co", "Inc", "Ltd", "Corp",
+    "St", "Ave", "Blvd",
+)
+
+ABBREVIATION_PATTERN = r"\b(" + "|".join(ABBREVIATIONS) + r")\."
+
+
 def split_into_sentences(paragraph: str) -> list[str]:
     """
     Splits a paragraph into sentences, intelligently handling common abbreviations and initials.
     """
-    # A list of common English abbreviations that can be followed by a period.
-    abbreviations = [
-        "Mr", "Mrs", "Ms", "Dr", "Prof", "Rev", "Hon", "Jr", "Sr",
-        "Cpl", "Sgt", "Gen", "Col", "Capt", "Lt", "Pvt",
-        "vs", "viz", "etc", "eg", "ie",
-        "Co", "Inc", "Ltd", "Corp",
-        "St", "Ave", "Blvd"
-    ]
-    
-    # Create a regex pattern for these abbreviations.
-    abbrev_pattern = r"\b(" + "|".join(abbreviations) + r")\."
+    # Protect the periods of common English abbreviations (module-level list).
+    abbrev_pattern = ABBREVIATION_PATTERN
     
     # Use a unique placeholder that is highly unlikely to be in the original text.
     placeholder = "<LUE_PERIOD>"
@@ -71,6 +78,114 @@ def split_into_sentences(paragraph: str) -> list[str]:
     return restored_sentences if restored_sentences else [paragraph]
 
 
+#: Every character that can stand in for an ellipsis.  ``.`` is the ASCII
+#: form; ``．`` (U+FF0E) and ``﹒`` (U+FE52) are the fullwidth and small full
+#: stops that CJK text reuses for a dot run; ``…`` (U+2026), ``‥`` (U+2025)
+#: and ``⋯`` (U+22EF) are the dedicated Unicode ellipsis, two-dot leader and
+#: midline horizontal ellipsis characters.
+_ELLIPSIS_CHARS = r".．﹒…‥⋯"
+
+#: One ellipsis, with any horizontal whitespace that separated it from its
+#: neighbours (``. . .``, ``Wait ... what``).  Two alternatives:
+#:
+#: * a run of two or more dot characters, optionally space-separated, which
+#:   covers ``..``, ``...``, ``....``, ``. . . .``, ``.…``, ``….`` and the
+#:   fullwidth/small variants;
+#: * a single dedicated ellipsis character, which is never a sentence period
+#:   and is therefore always an ellipsis even on its own.
+#:
+#: A lone ``.`` is deliberately *not* matched: it is sentence punctuation.
+_ELLIPSIS_RE = re.compile(
+    rf"[ \t]*(?:[{_ELLIPSIS_CHARS}](?:[ \t]*[{_ELLIPSIS_CHARS}])+"
+    rf"|[…‥⋯])[ \t]*"
+)
+
+#: Punctuation that may legitimately follow a final ellipsis (``He said..."``,
+#: ``(wait...)``).  If the rest of the text is nothing but these characters, the
+#: ellipsis ended the utterance.
+_ELLIPSIS_TRAILING_CLOSERS = "\"'”’»›)]}"
+
+
+def _ellipsis_ends_utterance(text, end):
+    """Return True if only closers and whitespace follow position *end*."""
+    tail = text[end:].strip()
+    return not tail or all(ch in _ELLIPSIS_TRAILING_CLOSERS for ch in tail)
+
+
+def _replace_ellipsis_with_pause(text):
+    """Rewrite every ellipsis in *text* to a pause the engine never voices.
+
+    Chirp3-HD (and other engines) pronounce a literal ``...`` as "dot dot
+    dot"; the sanitizer's allowlist then deletes ``…`` outright, which glues
+    the words on either side together (``and…then`` -> ``andthen``).  Neither
+    is acceptable, so all forms are converted here, before the punctuation
+    rules, to punctuation whose *only* job is a pause:
+
+    * mid-utterance -> ``", "`` (comma: a natural pause, never spoken);
+    * at the end of the utterance -> ``"."`` (a full stop gives the longer
+      trailing pause an ellipsis asks for, and keeps the sentence boundary
+      ``tts/google_cloud_tts._chunk_text`` prefers as a cut point);
+    * opening the utterance (nothing speakable before it) -> dropped, so the
+      rewrite never manufactures a leading comma;
+    * text that is nothing but an ellipsis -> ``","``, non-empty on purpose:
+      the TTS guard rejects it as unspeakable, but no provider is ever handed
+      an empty payload.
+
+    Any separator the ellipsis itself replaces (``Well,...``, ``me — ...``)
+    is absorbed, so the result never contains a doubled or leading comma.
+
+    Timing note: ``timing_calculator._trailing_pause`` reads the *original*
+    token and allots :data:`timing_calculator._ELLIPSIS_PAUSE_S` (0.40 s) for
+    an ellipsis, whereas the audio now pauses for a comma (shorter) or a full
+    stop (0.25 s).  The estimator constants are left alone: the highlight
+    schedule erring slightly long is preferable to the engine speaking the
+    dots aloud.
+
+    Args:
+        text: The text to rewrite.
+
+    Returns:
+        ``(rewritten_text, changed)``.  ``changed`` is False when no ellipsis
+        was present, which lets the caller skip its comma tidy-up and keeps
+        ellipsis-free input byte-identical.
+    """
+    if not text or not isinstance(text, str):
+        return text, False
+    if _ELLIPSIS_RE.search(text) is None:
+        return text, False
+
+    parts = []
+    last = 0
+    for match in _ELLIPSIS_RE.finditer(text):
+        prefix = text[last:match.start()]
+        # Drop separators the pause replaces: "Well,..." must not become
+        # "Well,.", and "me — ..." must not become "me , , it".
+        prefix = prefix.rstrip(" \t,;:")
+        terminal = _ellipsis_ends_utterance(text, match.end())
+
+        if prefix:
+            parts.append(prefix)
+            if not terminal:
+                # A stop already pauses, and a comma after it would double up:
+                # "Yes!..." -> "Yes! then", not "Yes!, then".
+                parts.append(" " if prefix[-1] in ".!?" else ", ")
+            elif prefix[-1] not in ".!?":
+                # A full stop gives the trailing pause.  When the prefix is
+                # already closed ("Yes!..." -> "Yes!") adding one would only
+                # duplicate the sentence stop.
+                parts.append(".")
+        # else: the ellipsis opens the utterance; nothing to pause after, so
+        # it is dropped rather than emitting a leading comma.
+        last = match.end()
+
+    parts.append(text[last:])
+    rewritten = "".join(parts)
+    if not rewritten.strip():
+        # An ellipsis-only segment still needs a non-empty payload.
+        return ",", True
+    return rewritten, True
+
+
 def sanitize_text_for_tts(text):
     """
     Sanitize text for TTS engines by removing special characters while preserving
@@ -78,6 +193,8 @@ def sanitize_text_for_tts(text):
     
     Replaces em dashes (—) with comma-space for natural TTS pause.
     Replaces hyphens between alphanumeric characters with spaces for compound words.
+    Rewrites every ellipsis form (``...``, ``…``, ``‥``, ``．．．``, spaced dots)
+    to a silent comma/full-stop pause — engines must never say "dot dot dot".
 
     Args:
         text: The text to sanitize
@@ -87,6 +204,10 @@ def sanitize_text_for_tts(text):
     """
     if not text or not isinstance(text, str):
         return ""
+
+    # Convert ellipses to pause punctuation before the punctuation rules below
+    # can delete them (see _replace_ellipsis_with_pause for the exact mapping).
+    text, had_ellipsis = _replace_ellipsis_with_pause(text)
 
     # Remove loose punctuation marks (periods, exclamation, question marks)
     # that are standalone (surrounded by whitespace or start/end of string).
@@ -108,7 +229,139 @@ def sanitize_text_for_tts(text):
     # Strip leading and trailing whitespace
     sanitized = sanitized.strip()
 
+    if had_ellipsis:
+        # Tidy only what the ellipsis rewrite can have created: a doubled
+        # comma where the ellipsis met existing punctuation, a space before
+        # the comma, and a leading comma when the utterance opens with the
+        # pause.  Skipping this for ellipsis-free text keeps that output
+        # byte-identical to before.
+        sanitized = re.sub(r'(?:\s*,\s*)+', ', ', sanitized)
+        sanitized = re.sub(r'\s+,', ',', sanitized)
+        sanitized = re.sub(r',\s*([;:])', r'\1', sanitized)
+        sanitized = re.sub(r'^[\s,]+', '', sanitized)
+        sanitized = sanitized.strip()
+        # An ellipsis-only segment must stay non-empty (see
+        # _replace_ellipsis_with_pause); the speakability guard skips it.
+        if not sanitized:
+            sanitized = ","
+
     return sanitized
+
+
+# Fast reject path: matches at least one Unicode word character.
+# ``\w`` includes the underscore, which is excluded explicitly via ``[^\W_]``.
+# This regex is only used to short-circuit the common punctuation-only case;
+# it also matches ``Lm`` (modifier letters such as U+30FC ー) and ``No``
+# (other numbers such as ½), which are *not* speakable, so a match here is
+# never sufficient on its own -- the exact answer comes from the
+# per-character Unicode general-category check below.
+_SPEAKABLE_CHAR_RE = re.compile(r"[^\W_]", re.UNICODE)
+
+
+def _is_speakable_char(ch):
+    """Return True if *ch* is a character class that TTS can pronounce.
+
+    Accepted categories:
+
+    * ``Lu``/``Ll``/``Lt``/``Lo`` — true letters (cased, titlecase, and
+      caseless letters such as CJK ideographs, Hebrew, Arabic, Thai).
+    * ``Nd`` — decimal digits.
+    * ``Nl`` — letter numbers (e.g. ``〇`` U+3007, ``Ⅻ`` U+216B); they are
+      written with letters in most scripts and read out as numbers.
+
+    Rejected on purpose:
+
+    * ``Lm`` — modifier letters.  ``U+30FC ー`` and ``U+FF70 ｰ`` (prolonged
+      sound marks), ``U+0640 ـ`` (Arabic tatweel) and ``U+3005 々``
+      (ideographic iteration mark) belong here.  They are graphic
+      decorations that extend a neighbouring glyph, so a string made only
+      of them (``"ーーー"``) has nothing to voice.
+    * ``No`` — other numbers: vulgar fractions (``½``), superscripts
+      (``²``), circled numbers (``①``), etc.  TTS engines either skip them
+      or read them incorrectly, and they routinely survive sanitization,
+      so treating them as speakable produced engine calls on pure symbol
+      soup.
+    * Everything else (punctuation, symbols, marks, separators, controls,
+      emoji).
+    """
+    category = unicodedata.category(ch)
+    if category == "Nd" or category == "Nl":
+        return True
+    return category.startswith("L") and category != "Lm"
+
+
+def is_speakable_for_tts(text):
+    """Return True if *text* contains at least one character TTS can voice.
+
+    The predicate is an explicit Unicode general-category test rather than
+    an enumeration of known-bad strings, so it is stable for scripts and
+    symbol ranges nobody remembered to list.  See :func:`_is_speakable_char`
+    for the exact decision:
+
+    * Speakable: true letters (``Lu``/``Ll``/``Lt``/``Lo``), decimal digits
+      (``Nd``) and letter numbers (``Nl``).  ``"Hello"``, ``"123"``,
+      ``"你好"``, ``"café"``, ``"Привет"`` and ``"〇"`` pass.
+    * Not speakable: modifier letters (``Lm``) and other numbers (``No``).
+      ``"ーーー"``, ``"ｰｰｰ"``, ``"ــ"``, ``"々"``, ``"½"``, ``"²"`` and
+      ``"①"`` all fail — these are glyph decorations or numeric symbols,
+      not words, and voicing them produces empty or garbage audio.
+    * Not speakable: ``""``, ``"   "``, ``"..."``, ``"…"``, ``". . ."``,
+      ``"!"``, ``","``, ``"-"``, ``"—"``, ``"()"``, ``"_"``, ``"___"``,
+      ``"🙂"`` and ``"***"`` — empty strings, whitespace, punctuation-only
+      strings, emoji-only strings, and underscores all fail.
+    * ``"Hello..."`` is speakable — punctuation is irrelevant when at least
+      one letter or number is present.
+
+    Note: ``"々"`` (U+3005) is classified ``Lm`` in Unicode, so a lone
+    iteration mark is rejected along with the other modifier letters.
+
+    Args:
+        text: The (already sanitized) text to inspect.
+
+    Returns:
+        ``True`` when the text contains at least one speakable letter or
+        number, ``False`` for non-strings, empty strings, and strings made
+        up only of punctuation, symbols, emoji, underscores, modifier
+        letters, non-decimal numbers, or whitespace.
+    """
+    if not text or not isinstance(text, str):
+        return False
+    # Cheap reject for the very common punctuation-only case.
+    if _SPEAKABLE_CHAR_RE.search(text) is None:
+        return False
+    return any(_is_speakable_char(ch) for ch in text)
+
+
+def sentence_words(text):
+    """Return the tokens of *text* that advance the word highlight.
+
+    This is the single source of truth for the sentence's timing index space.
+    The reader stores one entry per returned token in
+    ``current_sentence_words`` and ``ui_word_idx`` subscripts that list, while
+    the renderer walks the same tokens to paint the highlight. Every producer
+    of those lists must therefore call this function instead of re-deriving
+    the filter:
+
+    * ``reader._load_segment_words`` (persistent-sink path),
+    * ``reader``'s ``_new_sentence_started`` handler (legacy path),
+    * ``ui.iter_highlight_units`` and ``ui.get_current_word`` (rendering).
+
+    The predicate is :func:`is_speakable_for_tts`, i.e. "contains a letter or
+    number TTS can voice", so punctuation-only tokens (``"—"``, ``"”"``,
+    ``"•"``, ``"™"``) are visible on screen but never consume an index. For
+    ASCII text this selects exactly the same tokens as the old
+    ``re.search(r"[a-zA-Z0-9]", token)`` test; unlike that test it also
+    accepts non-ASCII letters (``"שלום"``, ``"café"``), which TTS does speak.
+
+    Args:
+        text: sentence text as displayed.
+
+    Returns:
+        The speakable tokens of *text*, in order; ``[]`` for non-strings.
+    """
+    if not text or not isinstance(text, str):
+        return []
+    return [token for token in text.split() if is_speakable_for_tts(token)]
 
 
 def clean_visual_text(text):

@@ -3,11 +3,11 @@ import platform
 import warnings
 import asyncio
 import logging
-import re
 from rich.console import Console
 
 from .base import TTSBase
 from .. import config
+from ..content_parser import is_speakable_for_tts
 
 warnings.filterwarnings("ignore")
 os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
@@ -208,9 +208,13 @@ class KokoroTTS(TTSBase):
                                 
                                 # Filter out None values which can cause errors in timing calculations
                                 if start_time is not None and end_time is not None:
-                                    # Only include tokens that contain alphanumeric characters
-                                    # This ensures consistency with the timing calculator and UI
-                                    if re.search(r'[a-zA-Z0-9]', word):
+                                    # Only include tokens TTS can actually voice. This is
+                                    # the predicate ``timing_calculator._get_highlightable_words``
+                                    # applies to the source text, so the spoken-word list
+                                    # and the displayed-word list keep the same slots
+                                    # (ASCII behaviour is unchanged; CJK/accented
+                                    # words are kept instead of silently dropped).
+                                    if is_speakable_for_tts(word):
                                         word_timings.append((word, start_time, end_time))
                     
                     return word_timings

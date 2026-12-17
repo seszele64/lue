@@ -709,7 +709,7 @@ For reference, a typical eBook chapter (5,000 words ≈ 30,000 characters) costs
 
 #### Limitations
 
-- **No word-level timing**: OpenAI TTS does not provide word-level timing metadata. The reader automatically switches to sentence-level highlighting for this provider.
+- **No native word timing**: OpenAI TTS does not provide word-level timing metadata. The reader uses its estimated word schedule by default (approximate). Set `LUE_ESTIMATED_WORD_HIGHLIGHT=0` for sentence-level highlighting.
 - **Internet required**: Audio generation requires an active internet connection.
 - **Rate limits**: OpenAI API has rate limits. Very large books may need to be read in sessions.
 - **4096 character limit**: Each request is limited to 4096 characters. Lue automatically splits text by sentence, so this is handled transparently.
@@ -741,7 +741,7 @@ For reference, a typical eBook chapter (5,000 words ≈ 30,000 characters) costs
 > pip install .            # or: pip install -e .
 > ```
 
-The provider produces MP3 audio and does **not** expose word-level timing, so Lue uses sentence-level highlighting for it.
+The provider produces MP3 audio and does **not** expose word-level timing, so Lue uses its estimated word schedule (approximate) by default; set `LUE_ESTIMATED_WORD_HIGHLIGHT=0` for sentence-level highlighting.
 
 #### Voices
 
@@ -771,7 +771,7 @@ CapCut voices are numeric resource IDs exposed by the SDK's catalogue (`data/Voi
 
 #### Limitations
 
-- **No word-level timing**: sentence-level highlighting is used.
+- **No native word timing**: word highlighting uses the estimated schedule (approximate) by default; `LUE_ESTIMATED_WORD_HIGHLIGHT=0` opts out to sentence level.
 - **Unofficial API**: reverse-engineered and subject to change without notice; not affiliated with CapCut/ByteDance.
 - **Device spoofing & ToS**: the SDK impersonates the CapCut desktop client; use may breach CapCut's terms and consume account credits.
 - **Rate limits / credits**: CapCut may throttle requests or exhaust free credits; avoid large batches in quick succession.
@@ -830,7 +830,7 @@ Optional environment variables:
 
 #### Limitations
 
-- **No word-level timing**: sentence-level highlighting is used.
+- **No native word timing**: word highlighting uses the estimated schedule (approximate) by default; `LUE_ESTIMATED_WORD_HIGHLIGHT=0` opts out to sentence level.
 - **Rate limits**: Google may throttle or temporarily block frequent requests. Avoid very large batches in quick succession.
 - **Unofficial endpoint**: relies on Google Translate's public TTS, which may change without notice.
 
@@ -838,7 +838,7 @@ Optional environment variables:
 
 ### NanoGPT TTS (SpaceXAI `xai-tts`)
 
-NanoGPT TTS uses the NanoGPT gateway (`https://nano-gpt.com/api/tts`) to reach the Runware-hosted SpaceXAI text-to-speech model. It requires a NanoGPT API key and an internet connection. The provider does not expose word-level timing metadata, so the reader falls back to sentence-level highlighting.
+NanoGPT TTS uses the NanoGPT gateway (`https://nano-gpt.com/api/tts`) to reach the Runware-hosted SpaceXAI text-to-speech model. It requires a NanoGPT API key and an internet connection. The provider does not expose word-level timing metadata, so the reader shows word highlighting from its estimated schedule (approximate; see the README section "Word Highlighting Without Native Timings").
 
 #### Setup
 
@@ -883,7 +883,7 @@ For reference, a typical eBook chapter (5,000 words ≈ 30,000 characters) costs
 
 #### Limitations
 
-- **No word-level timing**: The reader automatically switches to sentence-level highlighting.
+- **No native word timing**: word highlighting uses the estimated schedule (approximate) by default; `LUE_ESTIMATED_WORD_HIGHLIGHT=0` opts out to sentence level.
 - **Internet required**: Audio generation requires an active internet connection.
 - **5000 character limit**: Each request is limited to 5000 characters. Lue automatically chunks longer text at sentence boundaries and concatenates the audio, so this is handled transparently.
 - **Usage costs**: Every uncached sentence is a billed API call. The TTS cache avoids re-generating already-heard sentences.
