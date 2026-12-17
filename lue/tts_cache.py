@@ -44,10 +44,15 @@ class CacheHit:
 class TTSCache:
     """Persistent disk cache for TTS audio with LRU eviction.
 
-    Each cache entry is keyed by SHA-256(engine:voice:text)[:16]
+    Each cache entry is keyed by SHA-256(engine:voice[:variant]:text)[:16]
     and consists of:
       - {key}.{format}  — the audio file
       - {key}.json      — timing_info sidecar with text for collision detection
+
+    The optional ``variant`` distinguishes entries that share an engine and
+    voice but were produced under different generation settings (for example
+    word timepoints on vs. off).  When ``variant`` is empty the key format is
+    exactly the legacy ``engine:voice:text``, so existing caches keep working.
 
     A shared .cache_index.json tracks file sizes and last_accessed
     timestamps for LRU eviction decisions.
@@ -59,11 +64,18 @@ class TTSCache:
         max_size_bytes: int,
         engine_name: str,
         voice: str,
+        variant: str = "",
+        variant_getter: Optional[Callable[[], str]] = None,
     ) -> None:
         self.cache_dir = cache_dir
         self.max_size_bytes = max_size_bytes
         self.engine_name = engine_name
         self.voice = voice
+        # Static variant, used when ``variant_getter`` is not supplied.
+        self._variant = variant
+        # Live variant callable so settings changed at runtime (e.g. voice
+        # switches that also toggle word timepoints) invalidate correctly.
+        self._variant_getter = variant_getter
 
         self._engine_dir = os.path.join(cache_dir, engine_name)
         self._index_path = os.path.join(cache_dir, ".cache_index.json")
@@ -76,9 +88,29 @@ class TTSCache:
 
     # --- Public API ---------------------------------------------------
 
+    @property
+    def variant(self) -> str:
+        """Current cache variant, read live when a getter was supplied."""
+        if self._variant_getter is not None:
+            try:
+                value = self._variant_getter()
+            except Exception as e:
+                log.warning("Cache variant getter failed: %s — using static", e)
+                return self._variant
+            return value or ""
+        return self._variant
+
     def _cache_key(self, text: str) -> str:
-        """Compute deterministic 16-char hex key from (engine, voice, text)."""
-        input_str = f"{self.engine_name}:{self.voice}:{text}"
+        """Compute deterministic 16-char hex key from (engine, voice, variant, text).
+
+        The variant segment is omitted entirely when empty so legacy cache
+        keys stay byte-for-byte identical.
+        """
+        variant = self.variant
+        if variant:
+            input_str = f"{self.engine_name}:{self.voice}:{variant}:{text}"
+        else:
+            input_str = f"{self.engine_name}:{self.voice}:{text}"
         return hashlib.sha256(input_str.encode("utf-8")).hexdigest()[:16]
 
     def lookup(self, text: str) -> Optional[CacheHit]:
@@ -119,6 +151,21 @@ class TTSCache:
                     "Cache HASH COLLISION: '%s...' vs stored '%s...'",
                     text_preview,
                     stored_text[:40],
+                )
+                return None
+
+            # Variant check: settings that change the audio shape (timepoints,
+            # style, etc.) must not reuse each other's entries.  Entries written
+            # before variant support have no "variant" field and therefore match
+            # the current empty variant only.
+            current_variant = self.variant
+            stored_variant = sidecar.get("variant", "")
+            if stored_variant != current_variant:
+                log.debug(
+                    "Cache MISS (variant %r != %r): '%s...'",
+                    stored_variant,
+                    current_variant,
+                    text_preview,
                 )
                 return None
 
@@ -201,6 +248,7 @@ class TTSCache:
                 "timing_info": timing_info,
                 "engine": self.engine_name,
                 "voice": self.voice,
+                "variant": self.variant,
                 # Stamped so a later lookup knows the stored duration came
                 # from the frame-sum probe and does not need re-measuring.
                 "probe_version": _DURATION_PROBE_VERSION,

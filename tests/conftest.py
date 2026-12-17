@@ -53,6 +53,12 @@ os.environ.update(
         "LUE_NANOGPT_TTS_TIMEOUT": "5",
         "LUE_NANOGPT_TTS_MAX_RETRIES": "0",
         "LUE_NANOGPT_TTS_RETRY_BASE_DELAY": "0.1",
+        # Google: no accidental network hangs/retries, and timepoints stay off
+        # unless a test opts in (the default Chirp 3 voice cannot mark anyway).
+        "LUE_GOOGLE_TTS_TIMEOUT": "10",
+        "LUE_GOOGLE_TTS_MAX_RETRIES": "0",
+        "LUE_GOOGLE_TTS_RETRY_BASE_DELAY": "0.1",
+        "LUE_GOOGLE_TTS_WORD_TIMEPOINTS": "false",
         # Deterministic, single-threaded TTS behaviour.
         "LUE_TTS_PARALLEL_ENABLED": "False",
         "LUE_LOOKAHEAD_SENTENCES": "5",

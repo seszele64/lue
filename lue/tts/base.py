@@ -213,6 +213,23 @@ class TTSBase(ABC):
         """
         return True
 
+    @property
+    def cache_variant(self) -> str:
+        """Extra discriminator for the persistent TTS cache key.
+
+        The cache already keys entries by engine, voice and text.  A provider
+        whose request also depends on settings that can change *without* a
+        voice change (a resolved locale, an output-format option, an opt-in
+        timing path) must return a stable string here describing those
+        settings.  The reader passes a live getter to the cache, so a change
+        at runtime produces a different key and cannot reuse audio generated
+        under the previous settings.
+
+        The default is empty: providers with no such settings keep the legacy
+        ``engine:voice:text`` key format byte-for-byte.
+        """
+        return ""
+
     def get_overlap_seconds(self) -> float | None:
         """
         Deprecated: per-sentence crossfade/overlap was removed (spec-v3 §9.1).
