@@ -353,6 +353,35 @@ PDF_FOOTNOTE_MARGIN = 0.1  # Bottom 10% of page considered footnote area
 
 # UI settings
 SMOOTH_SCROLLING_ENABLED = True  # Enable smooth scrolling for keyboard navigation
+# Sleep timer: pause playback when the deadline passes so falling asleep never
+# lets the book run on.  The countdown is shown in the panel title; the cycle
+# hotkey walks ``SLEEP_TIMER_PRESETS_MINUTES`` and ``[``/``]`` step by
+# ``SLEEP_TIMER_STEP_MINUTES`` within ``MIN``/``MAX``.
+SLEEP_TIMER_PRESETS_MINUTES = [15, 30, 45, 60, 90]
+SLEEP_TIMER_STEP_MINUTES = 5
+SLEEP_TIMER_MIN_MINUTES = 5
+SLEEP_TIMER_MAX_MINUTES = 480
+SLEEP_TIMER_TOAST_SECONDS = 2.5
+# Minutes armed at startup (``--sleep``); 0 leaves the timer off.
+SLEEP_TIMER_INITIAL_MINUTES = 0
+
+# ``LUE_SLEEP_PRESETS`` overrides the preset cycle (comma/space separated
+# minutes, e.g. "10,20,40").  A malformed value is logged and ignored: a typo
+# must not make the reader unusable.
+_sleep_presets_env = (os.environ.get("LUE_SLEEP_PRESETS", "") or "").strip()
+if _sleep_presets_env:
+    from .sleep_timer import parse_preset_list as _parse_sleep_presets
+
+    _sleep_presets_parsed = _parse_sleep_presets(_sleep_presets_env)
+    if _sleep_presets_parsed:
+        SLEEP_TIMER_PRESETS_MINUTES = _sleep_presets_parsed
+    else:
+        _log.warning(
+            "LUE_SLEEP_PRESETS=%r is not a valid list of minutes; keeping %s",
+            _sleep_presets_env,
+            SLEEP_TIMER_PRESETS_MINUTES,
+        )
+
 UI_MODE = 2  # 0=minimal (text only), 1=medium (top bar only), 2=full (default), 3=speed reading
 UI_MODE_NAMES = ["minimal", "medium", "full", "speed"]
 

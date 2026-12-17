@@ -17,7 +17,7 @@ except ImportError:
     from importlib_resources import files
 from rich.console import Console
 from .reader import Lue
-from . import config, config_loader, input_handler, progress_manager, theme
+from . import config, config_loader, input_handler, progress_manager, sleep_timer, theme
 from .tts_manager import TTSManager, get_default_tts_model_name
 
 def get_keyboard_shortcuts_file(keys_arg):
@@ -211,6 +211,27 @@ async def main():
         help="Treat unknown theme tokens as fatal instead of warnings",
     )
     
+    parser.add_argument(
+        "--sleep",
+        metavar="DURATION",
+        default=None,
+        help=(
+            "Start with the sleep timer armed for DURATION (e.g. 45, 45m, 1h, "
+            "1h30m). While reading: S cycles presets, ] and [ adjust by 5 "
+            "minutes, Ctrl-T cancels."
+        ),
+    )
+
+    parser.add_argument(
+        "--sleep-presets",
+        metavar="MINUTES",
+        default=None,
+        help=(
+            "Comma-separated sleep-timer presets in minutes (e.g. 10,20,30) "
+            "used by the S cycle key. Default: 15,30,45,60,90."
+        ),
+    )
+
     if available_tts:
         # Add "none" option to available TTS choices
         tts_choices = ["none"] + available_tts
@@ -341,6 +362,29 @@ async def main():
     if args.mode is not None:
         config.UI_MODE = args.mode
         config.UI_MODE_OVERRIDE = True
+
+    # ── Sleep timer ────────────────────────────────────────────────────────
+    # Presets first: the --sleep value has to be clamped into the configured
+    # bounds, so a broken preset list must be rejected before arming anything.
+    if args.sleep_presets is not None:
+        presets = sleep_timer.parse_preset_list(args.sleep_presets)
+        if presets is None:
+            console.print(
+                "[bold red]Error: --sleep-presets expects positive minutes, "
+                f"e.g. 15,30,45 (got '{args.sleep_presets}').[/bold red]"
+            )
+            sys.exit(2)
+        config.SLEEP_TIMER_PRESETS_MINUTES = presets
+
+    if args.sleep is not None:
+        initial_minutes = sleep_timer.parse_minutes(args.sleep)
+        if initial_minutes is None:
+            console.print(
+                "[bold red]Error: --sleep expects a duration such as 45, 45m, "
+                f"1h or 1h30m (got '{args.sleep}').[/bold red]"
+            )
+            sys.exit(2)
+        config.SLEEP_TIMER_INITIAL_MINUTES = initial_minutes
 
     # Handle PDF filter settings
     if args.filter is not None:

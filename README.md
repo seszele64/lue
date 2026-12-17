@@ -21,6 +21,7 @@ Lue is a versatile terminal eBook and document reader that is designed to seamle
 | **Cross-Platform & Multilingual**    | Full support for macOS, Linux, Windows (via WSL) with 100+ languages and consistent global experience    |
 | **Speed Adjustment**                 | Adjust text-to-speech playback speed from 1x to 3x for personalized listening experience       |
 | **Auto-Scroll & Precise Word Highlighting**        | Automatic scrolling and word-level highlighting synchronized with actual speech, improving focus and concentration     |
+| **Sleep Timer**                         | Fall asleep to your book: a countdown pauses playback at the deadline and keeps your place     |
 | **Smart Persistence**                | Automatic progress saving, state restoration, and cross-session continuity for seamless reading|
 | **Fast Navigation**                  | Intuitive shortcuts, mouse support, smooth scrolling and chapters list for fast navigation.     |
 | **Extensive Customization**          | Fully customizable keyboard layouts (including Vim-style bindings), adjustable UI elements, colors, and display modes|
@@ -167,6 +168,13 @@ lue --voice "en-US-AriaNeural" path/to/your/book.epub
 # Set the speech speed (e.g., 1.5x)
 lue --speed 1.5 path/to/your/book.epub
 
+# Start with the sleep timer armed (45, 45m, 1h, 1h30m; 0 = off)
+lue --sleep 45m path/to/your/book.epub
+
+# Use custom sleep-timer presets for the S cycle (default: 15,30,45,60,90)
+lue --sleep-presets 10,20,30 path/to/your/book.epub
+lue --sleep-presets 5,10 path/to/your/book.epub   # or set LUE_SLEEP_PRESETS=5,10
+
 # Specify a language code if needed
 lue --lang a path/to/your/book.epub
 
@@ -210,10 +218,15 @@ lue -m 3 path/to/your/book.epub
 | `y` / `b`                               | Jump directly to the beginning or end of the document for quick navigation                     |
 | `r`                                     | Open the recent books menu to quickly switch between 5 last read books                       |
 | `,` / `.`                               | Decrease or increase text-to-speech playback speed (1x to 3x)                                  |
+| `S`                                     | Cycle the sleep timer through presets: 15, 30, 45, 60, 90 minutes and off                      |
+| `]` / `[`                               | Extend or shorten the sleep timer by 5 minutes (below 5 minutes turns it off)                  |
+| `Ctrl-T`                                | Cancel the sleep timer                                                                         |
 | `s` / `w`                               | Toggle sentence highlighting or word highlighting on/off                                       |
 | `v`                                     | Cycle through UI complexity modes (Minimal, Medium, Full)                                      |
 
 </div>
+
+The sleep timer is session-only and keeps running while you navigate. While it is armed, the title bar of UI modes 1 and 2 shows a countdown chip (`⏱ M:SS`) and every change is confirmed by a toast. 
 
 ### Mouse Controls
 

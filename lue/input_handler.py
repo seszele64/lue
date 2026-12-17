@@ -27,7 +27,11 @@ DEFAULT_KEYBOARD_SHORTCUTS = {
         "decrease_speed": ",",
         "increase_speed": ".",
         "toggle_sentence_highlight": "s",
-        "toggle_word_highlight": "w"
+        "toggle_word_highlight": "w",
+        "sleep_timer_cycle": "S",
+        "sleep_timer_more": "]",
+        "sleep_timer_less": "[",
+        "sleep_timer_cancel": "\x14"
     },
     "display_controls": {
         "toggle_auto_scroll": "a",
@@ -167,6 +171,14 @@ def _process_normal_key(reader, data):
         cmd = 'select_menu_item'
     elif _matches_shortcut(data, tts_shortcuts.get("play_pause", "p")):
         cmd = 'pause'
+    elif _matches_shortcut(data, tts_shortcuts.get("sleep_timer_cycle", "S")):
+        cmd = 'sleep_timer_cycle'
+    elif _matches_shortcut(data, tts_shortcuts.get("sleep_timer_more", "]")):
+        cmd = 'sleep_timer_more'
+    elif _matches_shortcut(data, tts_shortcuts.get("sleep_timer_less", "[")):
+        cmd = 'sleep_timer_less'
+    elif _matches_shortcut(data, tts_shortcuts.get("sleep_timer_cancel", "\x14")):
+        cmd = 'sleep_timer_cancel'
     elif _matches_shortcut(data, nav_shortcuts.get("prev_paragraph", "h")):
         cmd = 'prev_paragraph'
     elif _matches_shortcut(data, nav_shortcuts.get("prev_sentence", "j")):

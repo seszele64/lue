@@ -178,6 +178,7 @@ TOKEN_REGISTRY: dict[str, tuple[str, str, str, str]] = {
     "overlay_border": ("colors", "OVERLAY_BORDER", "cyan", "Overlay panel border colour"),
     "overlay_title": ("colors", "OVERLAY_TITLE", "bold cyan", "Overlay panel title style"),
     "overlay_selection": ("colors", "OVERLAY_SELECTION", "reverse bold cyan", "Selected overlay row style"),
+    "sleep_timer": ("colors", "SLEEP_TIMER", "bright_cyan", "Sleep-timer countdown/toast colour"),
     # ── icons ─────────────────────────────────────────────────────────────
     "playing": ("icons", "PLAYING", "▶", "Playing status icon"),
     "paused": ("icons", "PAUSED", "⏸", "Paused status icon"),
@@ -188,6 +189,7 @@ TOKEN_REGISTRY: dict[str, tuple[str, str, str, str]] = {
     "row_navigation": ("icons", "ROW_NAVIGATION", "↑↓", "Row navigation hint"),
     "page_navigation": ("icons", "PAGE_NAVIGATION", "↑↓", "Page navigation hint"),
     "quit": ("icons", "QUIT", "⏻", "Quit icon"),
+    "sleep": ("icons", "SLEEP", "⏱", "Sleep-timer icon"),
     "separator": ("icons", "SEPARATOR", "⸱", "Keyboard shortcut separator"),
     "selection_prefix": ("icons", "SELECTION_PREFIX", ">", "Selected overlay row prefix"),
     "progress_filled": ("icons", "PROGRESS_FILLED", "▓", "Filled progress bar cell"),

@@ -19,7 +19,11 @@
     "decrease_speed": ",",
     "increase_speed": ".",
     "toggle_sentence_highlight": "s",
-    "toggle_word_highlight": "w"
+    "toggle_word_highlight": "w",
+    "sleep_timer_cycle": "S",
+    "sleep_timer_more": "]",
+    "sleep_timer_less": "[",
+    "sleep_timer_cancel": "\u0014"
   },
   "display_controls": {
     "toggle_auto_scroll": "a",
