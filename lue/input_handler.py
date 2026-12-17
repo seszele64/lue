@@ -31,7 +31,8 @@ DEFAULT_KEYBOARD_SHORTCUTS = {
         "sleep_timer_cycle": "S",
         "sleep_timer_more": "]",
         "sleep_timer_less": "[",
-        "sleep_timer_cancel": "\x14"
+        "sleep_timer_cancel": "\x14",
+        "select_voice": "V",
     },
     "display_controls": {
         "toggle_auto_scroll": "a",
@@ -82,9 +83,9 @@ def _process_escape_sequence(reader, seq):
     cmd = None
 
     if last_char == 'A':
-        cmd = 'scroll_up' if (reader.show_recent_menu or reader.show_chapter_index) else 'prev_paragraph'
+        cmd = 'scroll_up' if (reader.show_recent_menu or reader.show_chapter_index or getattr(reader, 'show_voice_menu', False)) else 'prev_paragraph'
     elif last_char == 'B':
-        cmd = 'scroll_down' if (reader.show_recent_menu or reader.show_chapter_index) else 'next_paragraph'
+        cmd = 'scroll_down' if (reader.show_recent_menu or reader.show_chapter_index or getattr(reader, 'show_voice_menu', False)) else 'next_paragraph'
     elif last_char == 'C' and not (reader.show_recent_menu or reader.show_chapter_index):
         cmd = 'next_sentence'
     elif last_char == 'D' and not (reader.show_recent_menu or reader.show_chapter_index):
@@ -99,7 +100,11 @@ def _process_escape_sequence(reader, seq):
         cmd = 'move_to_end'
 
     if cmd:
-        if cmd in ('prev_paragraph', 'next_paragraph', 'prev_sentence', 'next_sentence'):
+        if (cmd in ('prev_paragraph', 'next_paragraph', 'prev_sentence', 'next_sentence')
+                and not getattr(reader, 'show_voice_menu', False)):
+            # Inside the voice picker the arrow keys only move the selection;
+            # killing playback there would bump the audio generation for a
+            # navigation that never happens.
             _kill_audio_immediately(reader)
         reader.post_command(cmd)
 
@@ -120,6 +125,10 @@ def _process_mouse_sequence(reader, sequence):
 
                 if mouse_part.endswith('M'):
                     if button == 0:
+                        if getattr(reader, 'show_voice_menu', False):
+                            reader.post_command(('voice_click', (x_pos, y_pos)))
+                            return
+
                         if reader.show_chapter_index:
                             reader.post_command(('chapter_click', (x_pos, y_pos)))
                             return
@@ -215,6 +224,8 @@ def _process_normal_key(reader, data):
         cmd = 'toggle_sentence_highlight'
     elif _matches_shortcut(data, tts_shortcuts.get("toggle_word_highlight", "w")):
         cmd = 'toggle_word_highlight'
+    elif _matches_shortcut(data, tts_shortcuts.get("select_voice", "V")):
+        cmd = 'toggle_voice_menu'
     elif _matches_shortcut(data, display_shortcuts.get("cycle_ui_complexity", "v")):
         cmd = 'cycle_ui_complexity'
     elif _matches_shortcut(data, display_shortcuts.get("toggle_chapter_index", "c")):

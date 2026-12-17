@@ -9,6 +9,56 @@ The process is:
 4.  Add a default voice for the model in `config.py`'s `TTS_VOICES` dictionary.
 5.  If the model requires a language code, add a default to `config.py`'s `TTS_LANGUAGE_CODES` dictionary.
 
+### Live Voice Catalogues (optional)
+
+The in-reader voice picker (`V`) only lists a provider's voices when Lue knows
+how to fetch them. Two providers are supported today without extra work:
+
+| Provider | Endpoint | Auth |
+| :--- | :--- | :--- |
+| `googlecloud` | `GET {base}/v1/voices` | API key in the `key` query parameter (Google's documented REST auth) |
+| `helperbird` | `GET {base}/v1/voices` | `X-API-Key` header only — no `?key=` fallback |
+
+To add a provider with a live list:
+
+1.  Implement the provider-specific call and normalisation in
+    `lue/provider_voices.py`. Normalise the response into
+    `{"name", "locale", "gender", "friendly_name"}` records. Reuse a shared
+    normaliser where the payload shape matches an existing provider; Google
+    and Helperbird both go through `_normalise_records`, with provider-specific
+    filtering applied afterwards (see `normalize_google_voices`).
+2.  Add the provider's canonical name to `SUPPORTED_PROVIDERS` in
+    `lue/provider_voices.py`, wire it into `fetch_catalogue()` there, and add it
+    to `SUPPORTED_PROVIDERS` in `lue/voices.py` (the two sets are intentionally
+    separate: `voices` owns the public contract).
+3.  Raise `ProviderVoicesError` (or `ProviderVoicesAuthError` /
+    `UnsupportedProviderVoices`) from the provider module. `lue/voices.py`
+    translates those into `VoiceCatalogueError` /
+    `UnsupportedVoiceCatalogue`, which is all the reader handles.
+
+Everything else lives in `lue/voices.py` and needs no per-provider work: the
+on-disk catalogue cache, the offline fallback (a failed refresh keeps the
+cached list), the per-provider saved selection, and the precedence rule that an
+explicit `--voice` beats the saved pick. Providers left out of
+`SUPPORTED_PROVIDERS` keep working with `--voice`/`TTS_VOICES` - the picker
+simply tells the user that no live list is available.
+
+Rules that are easy to get wrong:
+
+- **Never put a credential in a catalogue URL** unless the provider documents
+  it (Google's `key` query parameter is the documented exception). Helperbird's
+  catalogue is header-only because the relay ignores `?key=` and a URL key leaks
+  into logs. `provider_voices` redacts any secret echoed by a transport error
+  before it reaches an exception message.
+- **Filter voices the synthesizer cannot use.** Google's catalogue includes 30
+  bare Gemini speaker names (`Achernar`, `Aoede`, …) that require `modelName` in
+  the synthesis request, which `GoogleCloudTTS` does not send. Listing them
+  would only produce a failed pick, so `normalize_google_voices` keeps
+  locale-prefixed names only.
+- **A malformed payload is an error, not an empty list.** `fetch_catalogue`
+  must distinguish "zero voices" from "unrecognised envelope" so the picker
+  never presents a successful-but-empty result.
+
 ### The `TTSBase` Contract
 
 Your new class must implement the following properties and methods. The `Lue` application relies on this exact structure to function correctly.

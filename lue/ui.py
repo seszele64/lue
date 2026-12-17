@@ -43,6 +43,9 @@ class UIIcons:
     # Separators
     SEPARATOR = "⸱"
     
+    # Overlay menus (recent books / chapter index)
+    SELECTION_PREFIX = ">"
+    
     # Progress bar
     PROGRESS_FILLED = "▓"
     PROGRESS_EMPTY = "░"
@@ -85,6 +88,11 @@ class UIColors:
     
     # Progress bar colors
     PROGRESS_BAR = "bold blue"  # Used for the progress text in title
+    
+    # Overlay menus (recent books / chapter index)
+    OVERLAY_BORDER = "cyan"              # Border of the overlay panels
+    OVERLAY_TITLE = "bold cyan"          # Title text of the overlay panels
+    OVERLAY_SELECTION = "reverse bold cyan"  # Highlighted overlay row style
     
     # You can easily add theme presets here:
     @classmethod
@@ -996,6 +1004,100 @@ def _render_sleep_toast(text, width, height):
     return f"\033[{height};1H{rendered}"
 
 
+def voice_overlay_window(voices, scroll_offset, height):
+    """Return ``(start, visible_voices)`` for the voice overlay.
+
+    Shared by the renderer and by ``display_ui`` when it records the rows it
+    painted, so a mouse click can be matched against exactly what the user saw.
+    """
+    total = len(voices)
+    panel_height = min(max(total, 1) + 4, height - 4)
+    max_visible = max(1, panel_height - 4)
+    start = max(0, min(scroll_offset, max(0, total - max_visible)))
+    return start, voices[start:start + max_visible]
+
+
+def render_voice_overlay(reader, width, height):
+    """Render the voice picker overlay.
+
+    The overlay is deliberately independent of TTS provider internals: it
+    reads the list/loading/error state maintained by the reader, so providers
+    without a live catalogue can show their explanation here too.
+    """
+    provider = getattr(reader, "tts_provider_name", None) or "TTS"
+    voices = getattr(reader, "voice_list", None) or []
+    selected = getattr(reader, "voice_menu_selection_idx", 0)
+    scroll_offset = getattr(reader, "voice_menu_scroll_offset", 0)
+    loading = bool(getattr(reader, "voice_menu_loading", False))
+    error = getattr(reader, "voice_menu_error", None)
+    current_voice = getattr(reader, "tts_voice", None)
+
+    total = len(voices)
+    panel_height = min(max(total, 1) + 4, height - 4)
+    panel_width = min(72, width - 4)
+
+    if not voices:
+        if loading:
+            message = f"Fetching voices for {provider}..."
+        elif error:
+            message = error
+        else:
+            message = "No voices found for this provider."
+        content = Text(message, justify="center", style=COLORS.TEXT_NORMAL)
+    else:
+        table = Table(box=None, show_header=False, padding=0, expand=True)
+        table.add_column("Selection", width=2)
+        table.add_column("Current", width=2)
+        table.add_column("Voice", ratio=1, no_wrap=True, overflow="ellipsis")
+        table.add_column("Locale", width=7)
+        table.add_column("Gender", width=7)
+
+        start, visible = voice_overlay_window(voices, scroll_offset, height)
+        for offset_in_window, voice in enumerate(visible):
+            i = start + offset_in_window
+            is_selected = i == selected
+            name = voice.get("name", "")
+            is_current = bool(current_voice and name == current_voice)
+
+            if is_selected:
+                style = COLORS.OVERLAY_SELECTION
+                prefix = ICONS.SELECTION_PREFIX
+            else:
+                style = COLORS.TEXT_NORMAL
+                prefix = " "
+
+            table.add_row(
+                prefix,
+                "*" if is_current else " ",
+                Text(name, overflow="ellipsis", no_wrap=True),
+                voice.get("locale", ""),
+                voice.get("gender", ""),
+                style=style,
+            )
+        content = table
+
+    if error and voices:
+        subtitle = f"[yellow]{error}[/yellow]"
+    elif loading and voices:
+        subtitle = "[cyan]Refreshing voice list...[/cyan]"
+    else:
+        subtitle = "↑/↓ browse · Enter select · V close"
+
+    panel = Panel(
+        content,
+        title=f"[{COLORS.OVERLAY_TITLE}]Voices ({provider})[/{COLORS.OVERLAY_TITLE}]",
+        subtitle=subtitle,
+        subtitle_align="center",
+        border_style=COLORS.OVERLAY_BORDER,
+        box=box.ROUNDED,
+        width=panel_width,
+        height=panel_height,
+        padding=(1, 1),
+    )
+
+    return panel, panel_width, panel_height
+
+
 async def display_ui(reader):
     """Display the UI."""
     if reader.render_lock.locked():
@@ -1032,6 +1134,12 @@ async def display_ui(reader):
                 reader.show_chapter_index, reader.chapter_index_selection_idx,
                 # Sleep timer: countdown ticks once a second, toasts once each.
                 sleep_key,
+                # Voice picker state: async loading/errors must repaint the overlay
+                getattr(reader, 'show_voice_menu', False),
+                getattr(reader, 'voice_menu_selection_idx', 0),
+                getattr(reader, 'voice_menu_scroll_offset', 0),
+                getattr(reader, 'voice_menu_loading', False),
+                getattr(reader, 'voice_menu_error', None),
                 # Highlight style state: toggles repaint while paused, and the
                 # effective (gated) mode changes when the live segment's
                 # provenance does, so the frame must follow the reader.
@@ -1251,6 +1359,48 @@ async def display_ui(reader):
                     overlay += f"\033[{start_y + i + 1};{start_x + 1}H{line}"
 
                 full_output += overlay
+
+            # Overlay voice picker if needed (drawn last so it sits above the
+            # other overlays if states ever overlap during a transition)
+            if getattr(reader, 'show_voice_menu', False):
+                voice_panel, panel_width, panel_height = render_voice_overlay(reader, width, height)
+                with temp_console.capture() as capture:
+                    temp_console.print(voice_panel, end='', overflow='crop')
+                voice_output = capture.get()
+
+                voice_lines = voice_output.split('\n')
+
+                start_y = (height - panel_height) // 2
+                start_x = (width - panel_width) // 2
+
+                reader.voice_menu_panel_y = start_y
+                reader.voice_menu_panel_x = start_x
+                reader.voice_menu_panel_width = panel_width
+                reader.voice_menu_panel_height = panel_height
+
+                # Snapshot exactly the rows this frame painted.  A click is
+                # only accepted when it still maps to the same name, so a
+                # click queued before a refresh or a scroll is discarded
+                # instead of selecting whatever row now happens to be there.
+                voice_start, voice_window = voice_overlay_window(
+                    getattr(reader, 'voice_list', None) or [],
+                    getattr(reader, 'voice_menu_scroll_offset', 0),
+                    height,
+                )
+                reader.voice_menu_render_state = (
+                    (voice_start, [str(v.get('name') or '') for v in voice_window])
+                    if voice_window else None
+                )
+
+                overlay = ""
+                for i, line in enumerate(voice_lines):
+                    if i >= panel_height: break
+                    overlay += f"\033[{start_y + i + 1};{start_x + 1}H{line}"
+
+                full_output += overlay
+            else:
+                # No frame shows the picker, so nothing is clickable.
+                reader.voice_menu_render_state = None
 
             # Sleep-timer toast: written last so it lands on the bottom row,
             # on top of the panel border and any overlay.

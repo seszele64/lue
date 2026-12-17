@@ -23,7 +23,8 @@
     "sleep_timer_cycle": "S",
     "sleep_timer_more": "]",
     "sleep_timer_less": "[",
-    "sleep_timer_cancel": "\u0014"
+    "sleep_timer_cancel": "\u0014",
+    "select_voice": "V"
   },
   "display_controls": {
     "toggle_auto_scroll": "a",

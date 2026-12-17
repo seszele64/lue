@@ -60,6 +60,8 @@ When using Kokoro, make sure the `lang_code` matches your selected voice. For mo
 
 Edge TTS provides a wide variety of voices across many languages. Always include the full language code, country code, and voice name exactly as shown (e.g., en-US-JennyNeural):
 
+> **Tip:** press `V` in the reader to browse this list live and pick a voice without restarting. The lists below are a static copy you can use with `--voice`, `TTS_VOICES`, or an alias.
+
 #### Afrikaans (South Africa)
 
 *   af-ZA-AdriNeural (Female)
